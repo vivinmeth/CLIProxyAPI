@@ -51,7 +51,9 @@ func (c *SessionCache) Restore(bindings []SessionBinding, allowed func(string) b
 		newer := false
 		// The snapshot doesn't carry the provider-aware binding; keep the newest one it replaces,
 		// as Bind does for a selection without a session or provider.
+		// Nor does it carry upstream's cross-account failover flag: keep the replaced entry's.
 		var restored sessionBinding
+		restoredCrossAccount := false
 		for _, alias := range aliases {
 			if e, ok := c.entries[alias]; ok {
 				previous = append(previous, e)
@@ -60,11 +62,12 @@ func (c *SessionCache) Restore(bindings []SessionBinding, allowed func(string) b
 				}
 				if e.binding.sequence > restored.sequence {
 					restored = e.binding
+					restoredCrossAccount = e.crossAccount
 				}
 			}
 		}
 		if !newer {
-			c.replaceAliasGroupsLocked(binding.AuthID, binding.ExpiresAt, aliases, restored, previous...)
+			c.replaceAliasGroupsLocked(binding.AuthID, binding.ExpiresAt, aliases, restored, restoredCrossAccount, previous...)
 		}
 	}
 }

@@ -98,7 +98,7 @@ func (m *Manager) refreshingCandidates(ctx context.Context, providers []string, 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for id, a := range m.auths {
-		if a == nil || a.Disabled || !eligibility.allows(a) || (pinned != "" && pinned != id) {
+		if a == nil || a.Disabled || !eligibility.allows(a, model) || (pinned != "" && pinned != id) {
 			continue
 		}
 		if _, used := tried[id]; used {
@@ -184,6 +184,15 @@ func (m *tmxRefreshMutex) init() {
 }
 func (m *tmxRefreshMutex) Lock()   { m.init(); <-m.gate }
 func (m *tmxRefreshMutex) Unlock() { m.gate <- struct{}{} }
+func (m *tmxRefreshMutex) TryLock() bool {
+	m.init()
+	select {
+	case <-m.gate:
+		return true
+	default:
+		return false
+	}
+}
 func (m *tmxRefreshMutex) LockContext(ctx context.Context) error {
 	m.init()
 	select {

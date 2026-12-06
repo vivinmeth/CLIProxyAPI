@@ -66,7 +66,7 @@ func inferCodexWebsocketErrorStatus(payload []byte) int {
 	if !ok {
 		return 0
 	}
-	if isCodexUsageLimitError(body) || isCodexTransientCapacityError(body) {
+	if isCodexUsageLimitError(body) || isCodexBillingQuotaError(body) || isCodexTransientCapacityError(body) {
 		return http.StatusTooManyRequests
 	}
 	if codexTerminalErrorIsContextLength(body) {
@@ -101,31 +101,36 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
 	isUsageLimit := isCodexUsageLimitError(out)
-	transientCapacity := !isUsageLimit && isCodexTransientCapacityError(out)
+	isBillingQuota := isCodexBillingQuotaError(out)
+	transientCapacity := !isUsageLimit && !isBillingQuota && isCodexTransientCapacityError(out)
+	errCode := status
+	if isBillingQuota {
+		errCode = http.StatusTooManyRequests
+	}
 	statusError := statusErr{
-		code:               status,
+		code:               errCode,
 		msg:                string(out),
-		credentialScoped:   isUsageLimit && !modelLevelCooling,
-		transientRateLimit: transientCapacity && status == http.StatusTooManyRequests,
+		credentialScoped:   isBillingQuota || (isUsageLimit && !modelLevelCooling),
+		transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests,
 	}
 	now := time.Now()
 	// Hint precedence: the quota body reset wins, then the connection-limit
 	// immediate-retry contract, then the generic Retry-After header.
 	connectionLimit := isCodexWebsocketConnectionLimitError(payload)
-	if retryAfter := parseCodexRetryAfter(status, out, now); retryAfter != nil {
+	if retryAfter := parseCodexRetryAfter(errCode, out, now); retryAfter != nil {
 		statusError.retryAfter = retryAfter
 	} else if connectionLimit {
 		// The connection cap is not an account throttle: retry at once on a fresh connection.
 		retryAfter := time.Duration(0)
 		statusError.retryAfter = &retryAfter
-	} else if shouldParseCodexRetryAfterHeader(status) {
+	} else if shouldParseCodexRetryAfterHeader(errCode) {
 		if retryAfter := parseRetryAfterHeader(headers, now); retryAfter != nil {
 			statusError.retryAfter = retryAfter
 		}
 	}
 	if !connectionLimit {
 		// tmx: the envelope's headers count like an HTTP refusal's (codexHTTPRetryAfter).
-		statusError.retryAfter = codexHTTPRetryAfter(status, headers, out, statusError.retryAfter, now)
+		statusError.retryAfter = codexHTTPRetryAfter(errCode, headers, out, statusError.retryAfter, now)
 	}
 	return statusErrWithHeaders{
 		statusErr: statusError,

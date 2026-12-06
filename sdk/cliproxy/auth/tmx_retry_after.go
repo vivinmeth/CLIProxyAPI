@@ -41,9 +41,15 @@ func upstreamRetryAfterHeader(err error) http.Header {
 // otherwise skip for the trusted deadline wrapped inside it, and a trusted deadline is capped
 // like every other client hint. Nil when neither applies.
 func tmxTrustedRetryAfterHeader(err error) http.Header {
-	var pool *poolRetryAfterError
+	var pool *tmxPoolRetryAfterError
 	if errors.As(err, &pool) && pool != nil {
 		return safeRetryAfterHeader(min(pool.retryAfter, maxClientRetryAfter))
+	}
+	// Upstream's 502/503 pool reconciliation (v8.1.x) gets the same client cap; a zero deadline
+	// means "retry now on a sibling", which upstream reports without a header.
+	var upstreamPool *poolRetryAfterError
+	if errors.As(err, &upstreamPool) && upstreamPool != nil && !upstreamPool.deadline.IsZero() {
+		return safeRetryAfterHeader(min(time.Until(upstreamPool.deadline), maxClientRetryAfter))
 	}
 	// Upstream's pool-cooldown annotation (2026-11 upstream) gets the same client cap.
 	var poolCooldown *poolCooldownTerminalError
@@ -57,24 +63,24 @@ func tmxTrustedRetryAfterHeader(err error) http.Header {
 	return nil
 }
 
-// poolRetryAfterError reports the pool's recovery as the client's Retry-After for a refusal that
-// exhausted the pool. The upstream error (status, body, headers) is otherwise unchanged, and the
+// tmxPoolRetryAfterError reports the pool's recovery as the client's Retry-After for a refusal that
+// exhausted the pool (fork type; upstream's own poolRetryAfterError covers 502/503 reconciliation). The upstream error (status, body, headers) is otherwise unchanged, and the
 // per-credential deadlines MarkResult recorded are untouched.
-type poolRetryAfterError struct {
+type tmxPoolRetryAfterError struct {
 	error
 	retryAfter time.Duration
 }
 
-func (e *poolRetryAfterError) Unwrap() error { return e.error }
+func (e *tmxPoolRetryAfterError) Unwrap() error { return e.error }
 
-func (e *poolRetryAfterError) RetryAfter() *time.Duration {
+func (e *tmxPoolRetryAfterError) RetryAfter() *time.Duration {
 	retryAfter := e.retryAfter
 	return &retryAfter
 }
 
-func (e *poolRetryAfterError) StatusCode() int { return statusCodeFromError(e.error) }
+func (e *tmxPoolRetryAfterError) StatusCode() int { return statusCodeFromError(e.error) }
 
-func (e *poolRetryAfterError) Headers() http.Header {
+func (e *tmxPoolRetryAfterError) Headers() http.Header {
 	var headered interface{ Headers() http.Header }
 	if errors.As(e.error, &headered) && headered != nil {
 		return headered.Headers()
@@ -112,7 +118,7 @@ func (m *Manager) withPoolRetryAfter(ctx context.Context, err error, providers [
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for id, a := range m.auths {
-		if a == nil || a.Disabled || !eligibility.allows(a) || (pinned != "" && pinned != id) {
+		if a == nil || a.Disabled || !eligibility.allows(a, model) || (pinned != "" && pinned != id) {
 			continue
 		}
 		if _, ok := providerSet[canonicalSchedulingProvider(executorKeyFromAuth(a))]; !ok {
@@ -132,5 +138,5 @@ func (m *Manager) withPoolRetryAfter(ctx context.Context, err error, providers [
 	if soonest.IsZero() {
 		return err
 	}
-	return &poolRetryAfterError{error: err, retryAfter: soonest.Sub(now)}
+	return &tmxPoolRetryAfterError{error: err, retryAfter: soonest.Sub(now)}
 }

@@ -29,7 +29,7 @@ func tmxContributorBlocked(models ...string) *interfaces.ErrorMessage {
 // tmxProvidersForExecution checks resolved routes before dispatch: Grok-shell uses only xAI,
 // and Codex/Responses clients cannot request Claude models (internal/tmx/clients).
 func (h *BaseAPIHandler) tmxProvidersForExecution(ctx context.Context, entryProtocol, modelName, originalRequestedModel string, allowImageModel bool, routeDecision modelRouteDecision, execOptions modelExecutionOptions) ([]string, string, *interfaces.ErrorMessage) {
-	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions)
+	providers, normalizedModel, errMsg := h.providersForExecution(modelName, originalRequestedModel, allowImageModel, routeDecision, execOptions, ctx)
 	if errMsg != nil {
 		return providers, normalizedModel, errMsg
 	}
@@ -37,6 +37,23 @@ func (h *BaseAPIHandler) tmxProvidersForExecution(ctx context.Context, entryProt
 		return nil, "", errMsg
 	}
 	return providers, normalizedModel, nil
+}
+
+// tmxDecisionsModelProviders applies the same client rules to upstream's POST /v1/decisions,
+// which resolves providers apart from providersForExecution: the Contributor block, Grok-shell's
+// xAI-only boundary and the Codex/Responses no-Claude rule.
+func (h *BaseAPIHandler) tmxDecisionsModelProviders(ctx context.Context, entryProtocol, modelName, originalRequestedModel string, execOptions modelExecutionOptions) ([]string, *interfaces.ErrorMessage) {
+	if errMsg := tmxContributorBlocked(modelName, originalRequestedModel); errMsg != nil {
+		return nil, errMsg
+	}
+	providers, errMsg := h.decisionsModelProviders(modelName, execOptions.ForcedProvider)
+	if errMsg != nil {
+		return providers, errMsg
+	}
+	if errMsg = tmxClientModelRefusal(ctx, entryProtocol, providers, execOptions.Headers, originalRequestedModel, modelName); errMsg != nil {
+		return nil, errMsg
+	}
+	return providers, nil
 }
 
 // tmxClientModelRefusal applies Grok's boundary alongside the existing Codex/Responses rule.

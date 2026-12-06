@@ -237,5 +237,5 @@ func (m *Manager) overloadRetryAfter(err error, providers []string, model string
 	if backoff <= 0 {
 		return err, false
 	}
-	return &poolRetryAfterError{error: err, retryAfter: min(backoff, overloadClientRetryAfterCap)}, true
+	return &tmxPoolRetryAfterError{error: err, retryAfter: min(backoff, overloadClientRetryAfterCap)}, true
 }

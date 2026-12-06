@@ -900,14 +900,14 @@ func TestTMXTerminalRefusalPrecedesRequestScopedAction(t *testing.T) {
 				m := NewManager(nil, nil, nil)
 				_, _ = m.Register(ctx, &Auth{ID: "scoped", Provider: "antigravity", Status: StatusActive})
 				res := Result{AuthID: "scoped", Provider: "antigravity", Error: &Error{HTTPStatus: 403, Code: code, Message: refusals.StatusMessage(code)}}
-				applyRequestScopedActionToResult(action, true, &res)
+				applyRequestScopedActionToResult(nil, action, true, &res)
 				m.MarkResult(ctx, res)
 				got, _ := m.GetByID("scoped")
 				if res.Error.Code != code || !got.Disabled || got.LastError.Code != code {
 					t.Fatalf("request action replaced terminal code: %+v", res.Error)
 				}
 				ordinary := Result{Error: &Error{HTTPStatus: 403, Message: "ordinary"}}
-				applyRequestScopedActionToResult(action, true, &ordinary)
+				applyRequestScopedActionToResult(nil, action, true, &ordinary)
 				want := ErrorCodeRequestScoped
 				if action == RequestScopedActionStopAndCooldown || action == RequestScopedActionContinueAndCooldown {
 					want = ErrorCodeForceCooldown

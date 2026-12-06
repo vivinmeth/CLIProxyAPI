@@ -2,7 +2,8 @@ package handlers
 
 // tokenmaxx fork: an error's computed Retry-After (the later of the quota deadlines, rounded and
 // capped for clients) is authoritative. A raw upstream Retry-After copied by passthrough-headers
-// or into a WebSocket error envelope must not replace it.
+// or into a WebSocket error envelope must not replace it (the Responses WebSocket envelope
+// applies the same rule in openai_responses_websocket_forward.go).
 
 import (
 	"net/http"
@@ -28,12 +29,14 @@ func ErrorResponseHeaders(msg *interfaces.ErrorMessage, upstream bool) http.Head
 	}
 	if coreauth.HasTrustedRetryDeadline(msg.Error) {
 		// A trusted deadline that has passed, or a Home round with no hint, must not let a stale
-		// raw Retry-After through.
+		// raw Retry-After (or upstream's millisecond Retry-After-Ms) through.
 		delete(out, "Retry-After")
+		delete(out, "Retry-After-Ms")
 	}
 	if msg.Error != nil {
 		if computed := coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After"); len(computed) > 0 {
 			out["Retry-After"] = computed
+			delete(out, "Retry-After-Ms")
 		}
 	}
 	return out
@@ -44,27 +47,4 @@ func (h *BaseAPIHandler) WriteErrorResponseHeaders(dst http.Header, msg *interfa
 	for key, values := range ErrorResponseHeaders(msg, PassthroughHeadersEnabled(h.CurrentConfig())) {
 		dst[key] = values
 	}
-}
-
-// ErrorEnvelopeHeaders is msg.Addon with the computed Retry-After over a raw one, for error
-// envelopes that always carry the upstream headers (Responses WebSocket).
-func ErrorEnvelopeHeaders(msg *interfaces.ErrorMessage) http.Header {
-	if msg == nil || msg.Addon == nil {
-		return nil
-	}
-	out := http.Header{}
-	for key, values := range msg.Addon {
-		out[http.CanonicalHeaderKey(key)] = values
-	}
-	if coreauth.HasTrustedRetryDeadline(msg.Error) {
-		if computed := coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After"); len(computed) == 0 {
-			delete(out, "Retry-After")
-		}
-	}
-	if msg.Error != nil {
-		if computed := coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After"); len(computed) > 0 && out.Get("Retry-After") != "" {
-			out["Retry-After"] = computed
-		}
-	}
-	return out
 }

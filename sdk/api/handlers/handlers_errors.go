@@ -19,6 +19,9 @@ func statusFromError(err error) int {
 }
 
 func isAuthSelectionUnavailable(err error) bool {
+	if coreauth.IsExplicitSchedulerRejection(err) {
+		return false
+	}
 	type modelCooldownMarker interface {
 		IsModelCooldown() bool
 	}
@@ -36,8 +39,8 @@ func isAuthSelectionUnavailable(err error) bool {
 }
 
 func enrichAuthSelectionError(err error, providers []string, model string) error {
-	if err == nil {
-		return nil
+	if err == nil || coreauth.IsExplicitSchedulerRejection(err) {
+		return err
 	}
 
 	type modelCooldownMarker interface {
@@ -120,7 +123,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		status = msg.StatusCode
 	}
 	if msg != nil && msg.DirectResponse {
-		writeDirectErrorResponse(c, status, msg)
+		h.writeDirectErrorResponse(c, status, msg)
 		return
 	}
 	h.WriteErrorResponseHeaders(c.Writer.Header(), msg)
@@ -161,7 +164,27 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 	_, _ = c.Writer.Write(body)
 }
 
-func writeDirectErrorResponse(c *gin.Context, status int, msg *interfaces.ErrorMessage) {
+func hasHeaderIgnoreCase(headers http.Header, target string) bool {
+	for key, values := range headers {
+		if strings.EqualFold(key, target) && len(values) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, msg *interfaces.ErrorMessage) {
+	// tmx: the computed, capped Retry-After stays authoritative over raw Addon values
+	// (tmx_error_headers.go); explicitly supplied direct headers still win.
+	if msg != nil {
+		filtered := &interfaces.ErrorMessage{Error: msg.Error, Addon: FilterUpstreamHeaders(msg.Addon)}
+		for key, values := range ErrorResponseHeaders(filtered, msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig())) {
+			if len(values) == 0 || hasHeaderIgnoreCase(msg.Headers, key) {
+				continue
+			}
+			c.Writer.Header()[key] = values
+		}
+	}
 	for key, values := range FilterUpstreamHeaders(msg.Headers) {
 		if len(values) == 0 || IsCPAReservedResponseHeader(key) {
 			continue
