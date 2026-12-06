@@ -60,15 +60,18 @@ working:
   `internal/tmx/quota/meta.go`, which also polls `/muse-code/key`; Meta prices in
   `internal/tmx/pricing`. Contributor block (`muse/contributor.go`): hooks in
   `sdk/api/handlers/handlers_routing.go` (`handlers_routing_tmx.go`), `sdk/cliproxy/service_models.go`
-  and the top of the Meta executor's Execute / ExecuteStream / CountTokens. `../wiki/muse-code.md`,
+  (the final exclusion step before aliases, since v8.1.x moved it out of the `meta` case) and the
+  top of the Meta executor's Execute / ExecuteStream / CountTokens. `../wiki/muse-code.md`,
   `../wiki/quota-history.md`.
 - **Cooldown history** (`internal/tmx/cooldowns/`): append-only `tmx.cooldown_events`, a backstop
   trigger on `cliproxy.cooldown_store`, `GET /tmx/cooldowns/{history,stats}`. Hooks:
   `sdk/cliproxy/auth/tmx_cooldown_events.go`, `// tmx` lines in `conductor_cooldown.go`, start in
   `service_lifecycle.go`. `../wiki/cooldown-history.md`.
 - **OpenCode Go/Zen + client rules** (`internal/tmx/opencode`, `internal/tmx/clients`): no Claude model
-  reaches a Codex client (hooks: `handlers_routing_tmx.go`, the model-list handlers, `models_tmx.go`,
-  the spawn-agent catalog; upstream tests skip via `tmxSkipCodexToClaude`); Zen hidden from lists;
+  reaches a Codex client (hooks: `handlers_routing_tmx.go`, which also wraps upstream's
+  `POST /v1/decisions` provider lookup in `tmxDecisionsModelProviders` and passes the request
+  context to `providersForExecution`; the model-list handlers, `models_tmx.go`, the spawn-agent
+  catalog; upstream tests skip via `tmxSkipCodexToClaude`); Zen hidden from lists;
   OpenCode cost fields in `helps/usage_tmx.go` → request-log columns (`provider_cost.go`), masked
   `auth_label` (`authlabel.go`); `GoUsageLimitError` credential-scoped in the compat executor;
   per-account allowance readings (`tmx.opencode_quota`, `/tmx/opencode/quota`); OpenCode's usage API polled
@@ -149,3 +152,13 @@ Meta refusal breaker (FLT-148): `internal/tmx/refusals/meta_breaker.go` owns pro
 `tmx-meta-refusal-breaker` defaults to threshold 2 and window-seconds 3600 (bounds 1..100,
 60..86400). A full quiet window rearms future disables without clearing account refusals;
 a restart loses breaker history. `/tmx/pool` exposes `meta_refusal_breaker` with a fixed alert.
+
+Upstream sync hooks (FLT-431, v8.1.16): one per-credential refresh lock serves refresh, request-auth
+preparation (every provider since v8.1.x, so Meta's mint lock is the same lock) and Meta minting:
+`authRefreshLock.mu` is our channel mutex (`tmx_refresh_wait.go`), and upstream's
+`lockRefreshContext` waits on it within the request's 30-second refresh budget. Our pool
+Retry-After type is `tmxPoolRetryAfterError` (upstream's own `poolRetryAfterError` covers 502/503
+reconciliation); `tmxTrustedRetryAfterHeader` caps both. Upstream tests that assert upstream policy
+the fork overrides skip through `tmxSkipAccountRefusalPolicy` (auth), `tmxSkipCodexToClaude`
+(handlers), `tmxSkipExecutorRefusalLog` and `tmxSkipUsageRequestedModel` (executor). The v8 config
+validator allows our `tmx-meta-refusal-breaker` root beside `archive` (`config_v8.go`).
