@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/pgtext"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/refusals"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -92,7 +93,8 @@ func timePtr(t time.Time) *time.Time {
 }
 
 func truncate(s string) string {
-	s = strings.TrimSpace(s)
+	// Upstream text may hold NUL or invalid UTF-8, which Postgres TEXT refuses (FLT-439).
+	s = strings.TrimSpace(pgtext.Text(s))
 	if len(s) <= maxMessageLen {
 		return s
 	}

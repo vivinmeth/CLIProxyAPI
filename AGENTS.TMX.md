@@ -162,3 +162,10 @@ reconciliation); `tmxTrustedRetryAfterHeader` caps both. Upstream tests that ass
 the fork overrides skip through `tmxSkipAccountRefusalPolicy` (auth), `tmxSkipCodexToClaude`
 (handlers), `tmxSkipExecutorRefusalLog` and `tmxSkipUsageRequestedModel` (executor). The v8 config
 validator allows our `tmx-meta-refusal-breaker` root beside `archive` (`config_v8.go`).
+
+Postgres text (FLT-439): Postgres refuses NUL and invalid UTF-8 in TEXT and `\u0000` in JSONB, and
+upstream v8.1.16 joins caller scopes into session keys with NUL. Free text from clients or upstream
+goes through `internal/tmx/pgtext` (`Text`, `JSON`; archive's `cleanText`/`cleanJSON` call it) before
+it reaches Postgres; don't write a second scrubber. Keys that must round-trip exactly are escaped
+instead: `sessionbindings` stores a key holding NUL, invalid UTF-8 or its `~tmx-b64~` marker as the
+marker plus base64url, and every other key as it is.

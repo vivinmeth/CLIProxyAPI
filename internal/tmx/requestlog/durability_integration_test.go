@@ -141,16 +141,20 @@ func TestSpooledRowsSurviveRestart(t *testing.T) {
 func TestRefusedRowsAreDeadLettered(t *testing.T) {
 	dir := t.TempDir()
 	s, proxy, _ := openOutageStore(t, dir)
+	// A CHECK constraint stands in for content Postgres refuses: NUL text is now scrubbed (FLT-439).
+	if _, err := s.db.Exec(`ALTER TABLE ` + s.table() + ` ADD CONSTRAINT refuse_bad CHECK (trace_id NOT LIKE 'bad%')`); err != nil {
+		t.Fatal(err)
+	}
 	s.write([]Row{
 		{TS: time.Now(), TraceID: "ok1", Outcome: OutcomeSuccess},
-		{TS: time.Now(), TraceID: "bad", Outcome: OutcomeSuccess, Error: "nul\x00byte"},
+		{TS: time.Now(), TraceID: "bad", Outcome: OutcomeSuccess},
 		{TS: time.Now(), TraceID: "ok2", Outcome: OutcomeSuccess},
 	})
 	if n := countRows(t, s, `true`); n != 2 || s.rejected.Load() != 1 {
 		t.Fatalf("rows=%d rejected=%d", n, s.rejected.Load())
 	}
 	proxy.Down()
-	s.write([]Row{{TS: time.Now(), TraceID: "bad2", Outcome: OutcomeSuccess, Error: "x\x00"},
+	s.write([]Row{{TS: time.Now(), TraceID: "bad2", Outcome: OutcomeSuccess},
 		{TS: time.Now(), TraceID: "ok3", Outcome: OutcomeSuccess}})
 	proxy.Up()
 	waitUntil(t, "replay", func() bool { return s.spool.Pending() == 0 })

@@ -4,21 +4,64 @@ package sessionbindings
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
+
+// escapePrefix marks a session key or alias stored as base64url (FLT-439). Upstream v8.1.16 joins
+// the caller scope into affinity keys with NUL, which Postgres TEXT and JSONB refuse. Keys that
+// are valid UTF-8 without NUL are stored as they are, so rows written before the escape load
+// unchanged. A plain key that already starts with the prefix is escaped too, so every stored value
+// decodes to exactly one key. Pre-escape keys start with a provider name, never with "~".
+const escapePrefix = "~tmx-b64~"
+
+// skipWarnEvery bounds the warning for bindings Postgres refuses, which repeats every save.
+const skipWarnEvery = 10 * time.Minute
+
+func encodeKey(key string) string {
+	if strings.IndexByte(key, 0) < 0 && utf8.ValidString(key) && !strings.HasPrefix(key, escapePrefix) {
+		return key
+	}
+	return escapePrefix + base64.RawURLEncoding.EncodeToString([]byte(key))
+}
+
+func decodeKey(stored string) (string, error) {
+	rest, ok := strings.CutPrefix(stored, escapePrefix)
+	if !ok {
+		return stored, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(rest)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
 
 type Store struct {
 	db       *sql.DB
 	table    string
 	previous map[string]string
 	mu       sync.Mutex
+	lastWarn time.Time
+}
+
+// warnSkipped logs at most once per skipWarnEvery. It names no session key or auth id.
+func (s *Store) warnSkipped(msg string, count int, code string) {
+	if count == 0 || time.Since(s.lastWarn) < skipWarnEvery {
+		return
+	}
+	s.lastWarn = time.Now()
+	log.WithFields(log.Fields{"skipped": count, "sqlstate": code}).Warn(msg)
 }
 
 // Open shares the existing tmx database pool and follows its schema migration style.
@@ -44,18 +87,63 @@ func (s *Store) Load(ctx context.Context) ([]auth.SessionBinding, error) {
 	}
 	defer func() { _ = rows.Close() }()
 	out := []auth.SessionBinding{}
+	unreadable := 0
 	for rows.Next() {
 		var binding auth.SessionBinding
 		var aliases []byte
 		if err = rows.Scan(&binding.AuthID, &aliases, &binding.ExpiresAt); err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal(aliases, &binding.Aliases); err != nil {
-			return nil, err
+		// One unreadable row costs only its own binding, not the whole restore.
+		if json.Unmarshal(aliases, &binding.Aliases) != nil || decodeAliases(binding.Aliases) != nil {
+			unreadable++
+			continue
 		}
 		out = append(out, binding)
 	}
+	s.warnSkipped("tmx: session binding rows skipped on load; aliases unreadable", unreadable, "")
 	return out, rows.Err()
+}
+
+func decodeAliases(aliases []string) error {
+	for i, alias := range aliases {
+		key, err := decodeKey(alias)
+		if err != nil {
+			return err
+		}
+		aliases[i] = key
+	}
+	return nil
+}
+
+// upsert writes one binding inside a savepoint, so a value Postgres refuses (SQLSTATE class 22,
+// data exception) rolls back only that binding and the transaction stays usable.
+func (s *Store) upsert(ctx context.Context, tx *sql.Tx, binding auth.SessionBinding) (refused string, err error) {
+	stored := make([]string, len(binding.Aliases))
+	for i, alias := range binding.Aliases {
+		stored[i] = encodeKey(alias)
+	}
+	aliases, err := json.Marshal(stored)
+	if err != nil {
+		return "", err
+	}
+	if _, err = tx.ExecContext(ctx, `SAVEPOINT tmx_binding`); err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO `+s.table+` (session_key,auth_id,aliases,expires_at) VALUES ($1,$2,$3,$4)
+   ON CONFLICT(session_key) DO UPDATE SET auth_id=EXCLUDED.auth_id,aliases=EXCLUDED.aliases,expires_at=EXCLUDED.expires_at,updated_at=now()`, stored[0], binding.AuthID, aliases, binding.ExpiresAt)
+	var pgErr *pgconn.PgError
+	if err != nil && errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "22") && ctx.Err() == nil {
+		if _, errRollback := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT tmx_binding`); errRollback != nil {
+			return "", errRollback
+		}
+		return pgErr.Code, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx, `RELEASE SAVEPOINT tmx_binding`)
+	return "", err
 }
 
 // Save writes changed groups and deletes groups invalidated since the last successful save.
@@ -68,6 +156,7 @@ func (s *Store) Save(ctx context.Context, bindings []auth.SessionBinding) error 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	skipped, skippedCode := 0, ""
 	for _, binding := range bindings {
 		if len(binding.Aliases) == 0 || !binding.ExpiresAt.After(time.Now()) {
 			continue
@@ -83,15 +172,24 @@ func (s *Store) Save(ctx context.Context, bindings []auth.SessionBinding) error 
 		if s.previous[key] == string(raw) {
 			continue
 		}
-		aliases, _ := json.Marshal(binding.Aliases)
-		if _, err = tx.ExecContext(ctx, `INSERT INTO `+s.table+` (session_key,auth_id,aliases,expires_at) VALUES ($1,$2,$3,$4)
-   ON CONFLICT(session_key) DO UPDATE SET auth_id=EXCLUDED.auth_id,aliases=EXCLUDED.aliases,expires_at=EXCLUDED.expires_at,updated_at=now()`, key, binding.AuthID, aliases, binding.ExpiresAt); err != nil {
-			return err
+		refused, errUpsert := s.upsert(ctx, tx, binding)
+		if errUpsert != nil {
+			return errUpsert
+		}
+		if refused != "" {
+			// Keep the last stored state: its row is neither deleted nor marked current, so the
+			// next save tries this binding again.
+			skipped, skippedCode = skipped+1, refused
+			if old, ok := s.previous[key]; ok {
+				next[key] = old
+			} else {
+				delete(next, key)
+			}
 		}
 	}
 	for key := range s.previous {
 		if _, ok := next[key]; !ok {
-			if _, err = tx.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE session_key=$1`, key); err != nil {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE session_key=$1`, encodeKey(key)); err != nil {
 				return err
 			}
 		}
@@ -103,6 +201,7 @@ func (s *Store) Save(ctx context.Context, bindings []auth.SessionBinding) error 
 		return err
 	}
 	s.previous = next
+	s.warnSkipped("tmx: session bindings skipped; Postgres refused a value", skipped, skippedCode)
 	return nil
 }
 

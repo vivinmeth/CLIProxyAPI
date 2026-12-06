@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/durability"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/pgtext"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/pricing"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/spool"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -697,7 +698,14 @@ func insertValues(rows []Row) (string, []any) {
 			fmt.Fprintf(&b, "$%d", i*len(columnNames)+c+1)
 		}
 		b.WriteString(")")
-		args = append(args, rowFields(r)...)
+		fields := rowFields(r)
+		for _, f := range fields {
+			// Postgres refuses NUL and invalid UTF-8 in TEXT, and one such row fails the batch (FLT-439).
+			if p, ok := f.(*string); ok {
+				*p = pgtext.Text(*p)
+			}
+		}
+		args = append(args, fields...)
 	}
 	return b.String(), args
 }

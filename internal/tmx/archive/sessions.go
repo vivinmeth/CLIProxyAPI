@@ -225,8 +225,10 @@ func (a *Archive) IngestSession(ctx context.Context, in SessionIngest) (*IngestR
 			metadata = sessions.metadata || EXCLUDED.metadata,
 			updated_at = now()
 		RETURNING (xmax = 0)`,
-		id, in.Harness, in.ExternalID, in.HarnessVersion, in.Machine, in.Project, in.CWD, in.Title,
-		viaProxy, timePtr(in.StartedAt), timePtr(in.EndedAt), rawOrEmpty(in.Metadata, "{}")).Scan(&created)
+		// Free text and metadata are scrubbed for Postgres; ids are kept exact (FLT-439).
+		id, in.Harness, in.ExternalID, cleanText(in.HarnessVersion), cleanText(in.Machine), cleanText(in.Project),
+		cleanText(in.CWD), cleanText(in.Title), viaProxy, timePtr(in.StartedAt), timePtr(in.EndedAt),
+		string(cleanJSON([]byte(rawOrEmpty(in.Metadata, "{}"))))).Scan(&created)
 	if err != nil {
 		return nil, fmt.Errorf("session upsert: %w", err)
 	}
