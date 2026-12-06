@@ -204,3 +204,28 @@ func TestEncodeKeyRoundTripsAndKeepsPlainKeys(t *testing.T) {
 		t.Fatal("corrupt escaped key decoded")
 	}
 }
+
+// A second save that changes only invalid bytes in an alias must reach the database: the change
+// check compares the escaped form, not JSON of the raw aliases (which maps both to U+FFFD).
+func TestPostgresSessionBindingsAliasOnlyByteChangeIsSaved(t *testing.T) {
+	db, schema := openTestSchema(t)
+	ctx := context.Background()
+	s, err := Open(ctx, db, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().Add(time.Hour)
+	first := []auth.SessionBinding{{AuthID: "a", Aliases: []string{"claude::main::opus", "claude::\xff::opus"}, ExpiresAt: exp}}
+	second := []auth.SessionBinding{{AuthID: "a", Aliases: []string{"claude::main::opus", "claude::\xfe::opus"}, ExpiresAt: exp}}
+	if err = s.Save(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Save(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireSameBindings(t, "after alias-only change", loaded, second)
+}

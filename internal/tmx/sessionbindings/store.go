@@ -116,13 +116,20 @@ func decodeAliases(aliases []string) error {
 	return nil
 }
 
-// upsert writes one binding inside a savepoint, so a value Postgres refuses (SQLSTATE class 22,
-// data exception) rolls back only that binding and the transaction stays usable.
-func (s *Store) upsert(ctx context.Context, tx *sql.Tx, binding auth.SessionBinding) (refused string, err error) {
+// storedBinding is the binding as it is stored: escaped aliases (a copy; the caller's stay as
+// they are). Its JSON is also the change fingerprint, which must keep every byte: plain JSON of
+// the raw aliases turns invalid UTF-8 into U+FFFD, so distinct aliases would look unchanged.
+func storedBinding(binding auth.SessionBinding) auth.SessionBinding {
 	stored := make([]string, len(binding.Aliases))
 	for i, alias := range binding.Aliases {
 		stored[i] = encodeKey(alias)
 	}
+	return auth.SessionBinding{AuthID: encodeKey(binding.AuthID), Aliases: stored, ExpiresAt: binding.ExpiresAt}
+}
+
+// upsert writes one binding inside a savepoint, so a value Postgres refuses (SQLSTATE class 22,
+// data exception) rolls back only that binding and the transaction stays usable.
+func (s *Store) upsert(ctx context.Context, tx *sql.Tx, binding auth.SessionBinding, stored []string) (refused string, err error) {
 	aliases, err := json.Marshal(stored)
 	if err != nil {
 		return "", err
@@ -164,7 +171,8 @@ func (s *Store) Save(ctx context.Context, bindings []auth.SessionBinding) error 
 		key := binding.Aliases[0]
 		// PostgreSQL timestamps have microsecond resolution.
 		binding.ExpiresAt = binding.ExpiresAt.UTC().Truncate(time.Microsecond)
-		raw, errMarshal := json.Marshal(binding)
+		stored := storedBinding(binding)
+		raw, errMarshal := json.Marshal(stored)
 		if errMarshal != nil {
 			return errMarshal
 		}
@@ -172,7 +180,7 @@ func (s *Store) Save(ctx context.Context, bindings []auth.SessionBinding) error 
 		if s.previous[key] == string(raw) {
 			continue
 		}
-		refused, errUpsert := s.upsert(ctx, tx, binding)
+		refused, errUpsert := s.upsert(ctx, tx, binding, stored.Aliases)
 		if errUpsert != nil {
 			return errUpsert
 		}
