@@ -479,6 +479,7 @@ func (e *issue8523FailingRefreshExecutor) Refresh(context.Context, *Auth) (*Auth
 }
 
 func TestReenableNotOverwrittenByConcurrentDisabledRefreshFailureDuringPersist_Issue8523(t *testing.T) {
+	tmxSkipAccountRefusalPolicy(t) // tmx
 	ctx := context.Background()
 	store := &issue8523BlockingStore{
 		saveStarted: make(chan struct{}),

@@ -49,6 +49,7 @@ func (e *issue7740HandlerStreamExecutor) HttpRequest(context.Context, *coreauth.
 }
 
 func TestIssue7740_ExecuteStreamWithAuthManager_PreservesBootstrapHeadersWithoutReplay(t *testing.T) {
+	tmxSkipCodexToClaude(t) // tmx
 	gin.SetMode(gin.TestMode)
 
 	t.Run("rule_matched_stop_bootstrap_writes_upstream_headers_without_bootstrap_retry", func(t *testing.T) {

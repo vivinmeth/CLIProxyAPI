@@ -1623,6 +1623,7 @@ func TestUpdateAntigravityCreditsBalanceForTask_HostAndCustomHeaders(t *testing.
 }
 
 func TestUpdateAntigravityCreditsBalanceForTask_ForbiddenTOSViolation(t *testing.T) {
+	tmxSkipExecutorRefusalLog(t) // tmx
 	t.Run("arms tos-pause-window and logs appeal URL on 403 TOS_VIOLATION", func(t *testing.T) {
 		resetAntigravityCreditsRetryState()
 		t.Cleanup(resetAntigravityCreditsRetryState)

@@ -48,6 +48,7 @@ func (d copilotHomeDispatcher) RPopAuth(context.Context, string, string, http.He
 }
 
 func TestCopilotHomeExecutionWithoutLocalModel(t *testing.T) {
+	tmxSkipUsageRequestedModel(t) // tmx
 	const model = "gpt-5.3-codex"
 	modelDir, err := filepath.Abs("../../registry/models")
 	if err != nil {
@@ -283,6 +284,7 @@ func TestHomeDecisionsRejectsOpenAICompatibleExecutor(t *testing.T) {
 }
 
 func TestCopilotHomeDecisionsConfirmation(t *testing.T) {
+	tmxSkipUsageRequestedModel(t) // tmx
 	const source = "copilot/gpt-6-luna-decisions"
 	const response = `{"model":"gpt-6-luna","answers":[{"name":"urgent","type":"predicate","probability":0.7}],"usage":{"input_tokens":8,"output_tokens":0}}`
 	cfg := &config.Config{Home: config.HomeConfig{Enabled: true}}

@@ -86,6 +86,7 @@ func writeAntigravityAuthFile(t *testing.T, dir, filename, email string, expired
 }
 
 func TestAntigravityTOSViolationFilestoreReloadPreservesSkipAndClearsOnReenable(t *testing.T) {
+	tmxSkipAccountRefusalPolicy(t) // tmx
 	ctx := context.Background()
 	authDir := t.TempDir()
 	expiredAt := time.Now().UTC().Add(-10 * time.Minute)

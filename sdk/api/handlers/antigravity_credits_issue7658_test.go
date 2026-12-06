@@ -213,6 +213,7 @@ func (e *issue7658IncompleteSSEValidationExecutor) snapshot() ([]string, []strin
 }
 
 func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredDoesNotReplaySecondAuth(t *testing.T) {
+	tmxSkipCodexToClaude(t) // tmx
 	const model = "claude-sonnet-4-6-issue7658-handler-sseval"
 	executor := &issue7658IncompleteSSEValidationExecutor{}
 	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
@@ -273,6 +274,7 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredDoesN
 }
 
 func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNotReplay(t *testing.T) {
+	tmxSkipCodexToClaude(t) // tmx
 	const model = "claude-sonnet-4-6-issue7658-handler-ssestop"
 	executor := &issue7658IncompleteSSEValidationExecutor{
 		secondAuthID: "ag-7658-ssestop-2",

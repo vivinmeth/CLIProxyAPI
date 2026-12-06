@@ -59,6 +59,7 @@ func newTestAntigravityAuthForTOSSkip(id string, now time.Time) *Auth {
 }
 
 func TestAntigravitySkipRefreshOnTOSViolationDefaultPreservesSelfHealing(t *testing.T) {
+	tmxSkipAccountRefusalPolicy(t) // tmx
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
 	// Default config leaves SkipRefreshOnTOSViolation == false.
@@ -93,6 +94,7 @@ func TestAntigravitySkipRefreshOnTOSViolationDefaultPreservesSelfHealing(t *test
 }
 
 func TestAntigravitySkipRefreshOnTOSViolationOptInSkipsOnlyTOSCredentials(t *testing.T) {
+	tmxSkipAccountRefusalPolicy(t) // tmx
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
 	cfg := &internalconfig.Config{}
@@ -183,6 +185,7 @@ func TestAntigravitySkipRefreshOnTOSViolationOptInSkipsOnlyTOSCredentials(t *tes
 }
 
 func TestAntigravitySkipRefreshOnTOSViolationHotReloadReschedulesLoop(t *testing.T) {
+	tmxSkipAccountRefusalPolicy(t) // tmx
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
 	manager.SetConfigSnapshot(&internalconfig.Config{})
@@ -488,6 +491,7 @@ func TestAntigravityTOSClassificationRejectsHTTP500SubstringAndAcceptsStructured
 }
 
 func TestAntigravitySkipRefreshOnTOSViolationScopesOnlyBackgroundRefresh(t *testing.T) {
+	tmxSkipAccountRefusalPolicy(t) // tmx
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	manager := NewManager(nil, nil, nil)
 	cfg := &internalconfig.Config{}

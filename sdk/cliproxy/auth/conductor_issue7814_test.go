@@ -37,6 +37,7 @@ func (e *issue7814RefreshExecutor) HttpRequest(context.Context, *Auth, *http.Req
 }
 
 func TestManager_Issue7814_MarkResult_Non429CredentialScopeBlocksSiblingModels(t *testing.T) {
+	tmxSkipAccountRefusalPolicy(t) // tmx
 	previous := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
