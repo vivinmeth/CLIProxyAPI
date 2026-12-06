@@ -608,6 +608,10 @@ func applyRequestScopedActionToResult(err error, action string, okAction bool, r
 	if result == nil || result.Error == nil {
 		return
 	}
+	if tmxTerminalRefusal(result.Error) { // tmx: an account refusal keeps its code; no rule or policy rewrites it.
+		result.CredentialScope = true
+		return
+	}
 	provider := result.Provider
 	if strings.TrimSpace(provider) == "" {
 		provider = attemptProviderFromError(err)
@@ -635,9 +639,6 @@ func applyRequestScopedActionToResult(err error, action string, okAction bool, r
 		return
 	}
 	if !okAction {
-		return
-	}
-	if tmxTerminalRefusal(result.Error) { // tmx: an account refusal cannot become periodic retries.
 		return
 	}
 	if action == RequestScopedActionStop || action == RequestScopedActionContinue {

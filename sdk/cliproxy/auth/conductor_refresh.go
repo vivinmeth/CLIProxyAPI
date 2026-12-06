@@ -2102,6 +2102,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		return nil, errors.New("auth or executor not found")
 	}
 	if tmxAuthDisabled(auth) { // tmx: even forced refresh requires explicit re-enable.
+		m.queueRefreshUnschedule(id)
 		return nil, errors.New("auth is disabled")
 	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {

@@ -29,8 +29,11 @@ func TestTMXGoogleRefusalStatusClassification(t *testing.T) {
 	}{
 		{"validation", tmxValidationResponse, refusals.GoogleValidation, 403},
 		{"legacy ToS", antigravityTOSBody, "tos_violation", 403},
-		{"malformed validation", tmxValidationResponse[:len(tmxValidationResponse)-1], "", 403},
-		{"malformed ToS", antigravityTOSBody[:len(antigravityTOSBody)-1], "", 403},
+		// A malformed validation body never becomes our permanent refusal; since v8.1.x upstream's
+		// lenient RPC parser reads it as its own non-terminal validation_required cooldown, and
+		// reads a truncated ToS body as ToS (upstream's long-standing disable path).
+		{"malformed validation", tmxValidationResponse[:len(tmxValidationResponse)-1], "validation_required", 403},
+		{"malformed ToS", antigravityTOSBody[:len(antigravityTOSBody)-1], "tos_violation", 403},
 		{"wrong ToS HTTP status", antigravityTOSBody, "", 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

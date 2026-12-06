@@ -5170,6 +5170,9 @@ func persistTOSViolationMetadata(auth *Auth, err *Error) {
 	if auth == nil {
 		return
 	}
+	if err != nil && !strings.EqualFold(strings.TrimSpace(err.Code), "tos_violation") {
+		return // tmx: other account refusals keep only their fixed marker (tmx_account_refusal.go).
+	}
 	if auth.Metadata == nil {
 		auth.Metadata = make(map[string]any)
 	}

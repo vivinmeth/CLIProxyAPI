@@ -45,16 +45,20 @@ func tmxTrustedRetryAfterHeader(err error) http.Header {
 	if errors.As(err, &pool) && pool != nil {
 		return safeRetryAfterHeader(min(pool.retryAfter, maxClientRetryAfter))
 	}
-	// Upstream's 502/503 pool reconciliation (v8.1.x) gets the same client cap; a zero deadline
-	// means "retry now on a sibling", which upstream reports without a header.
-	var upstreamPool *poolRetryAfterError
-	if errors.As(err, &upstreamPool) && upstreamPool != nil && !upstreamPool.deadline.IsZero() {
-		return safeRetryAfterHeader(min(time.Until(upstreamPool.deadline), maxClientRetryAfter))
-	}
 	// Upstream's pool-cooldown annotation (2026-11 upstream) gets the same client cap.
 	var poolCooldown *poolCooldownTerminalError
 	if errors.As(err, &poolCooldown) && poolCooldown != nil && !poolCooldown.deadline.IsZero() {
 		return safeRetryAfterHeader(min(time.Until(poolCooldown.deadline), maxClientRetryAfter))
+	}
+	// Upstream's 502/503 pool reconciliation (v8.1.x) gets the same cap. A zero deadline means a
+	// healthy sibling can serve now: report no Retry-After (an empty, non-nil header), so an inner
+	// per-attempt deadline cannot surface.
+	var upstreamPool *poolRetryAfterError
+	if errors.As(err, &upstreamPool) && upstreamPool != nil {
+		if upstreamPool.deadline.IsZero() {
+			return http.Header{}
+		}
+		return safeRetryAfterHeader(min(time.Until(upstreamPool.deadline), maxClientRetryAfter))
 	}
 	var trusted *trustedRetryAfterError
 	if errors.As(err, &trusted) && trusted != nil && !trusted.deadline.IsZero() {

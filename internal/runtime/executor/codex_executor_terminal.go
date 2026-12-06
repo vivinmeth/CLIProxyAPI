@@ -401,7 +401,7 @@ func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header,
 //   - anything else (turn_rate_limit_exceeded, rate_limit_exceeded, model capacity, overload):
 //     a transient throttle, so the provider's Retry-After wins. Window resets are ignored.
 func newCodexHTTPStatusErr(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) error {
-	err := newCodexStatusErrWithCooling(statusCode, body, modelLevelCooling)
+	err := newCodexStatusErrWithHeadersAndCooling(statusCode, headers, body, modelLevelCooling)
 	err.retryAfter = codexHTTPRetryAfter(err.code, headers, []byte(err.msg), err.retryAfter, time.Now())
 	if kept := helps.CodexErrorResponseHeaders(headers); kept != nil {
 		return statusErrWithHeaders{statusErr: err, headers: kept}

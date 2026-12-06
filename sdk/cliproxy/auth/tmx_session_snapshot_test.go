@@ -28,14 +28,16 @@ func TestSessionBindingSnapshotRestorePreservesPicksAndAliases(t *testing.T) {
 		}
 	}
 	restored.RestoreSessionBindings(bindings)
+	if restored.BoundSessionCounts()["b"] != 1 {
+		t.Fatalf("aliases counted as separate sessions: %v", restored.BoundSessionCounts())
+	}
+	// Since v8.1.x upstream splits an alias group when a request names only one of its
+	// session ids, so the count is checked right after restore, before the picks.
 	for _, session := range []string{"session-one", "session-alias"} {
 		picked, err := fresh.Pick(ctx, "claude", "opus", executor.Options{Headers: map[string][]string{"X-Claude-Code-Session-Id": {session}}}, []*Auth{a, b})
 		if err != nil || picked.ID != "b" {
 			t.Fatalf("restored pick=%v err=%v", picked, err)
 		}
-	}
-	if restored.BoundSessionCounts()["b"] != 1 {
-		t.Fatalf("aliases counted as separate sessions: %v", restored.BoundSessionCounts())
 	}
 }
 
