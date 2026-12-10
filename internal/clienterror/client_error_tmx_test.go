@@ -34,8 +34,9 @@ func TestIsGoogleEntityNotFound(t *testing.T) {
 			if got := IsGoogleEntityNotFound(test.status, test.err); got != test.want {
 				t.Fatalf("IsGoogleEntityNotFound() = %v, want %v", got, test.want)
 			}
-			if test.want && !IsRequestFault(test.status, test.err) {
-				t.Fatal("IsRequestFault() = false, want true")
+			// Not a request fault: the conductor must still try other credentials.
+			if test.want && IsRequestFault(test.status, test.err) {
+				t.Fatal("IsRequestFault() = true, want false")
 			}
 		})
 	}

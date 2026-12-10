@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -36,6 +37,19 @@ var flt570HighThinkingBody = []byte(`{"contents":[{"role":"user","parts":[{"text
 // each attempt's upstream error; nil means the fake upstream answers 200.
 func flt570Fixture(t *testing.T, failure func(call int) error) (*Manager, *Auth, *int) {
 	t.Helper()
+	manager, auths, calls := flt570FixtureN(t, 1, func(_ *Auth, call int) error {
+		if failure != nil {
+			return failure(call)
+		}
+		return nil
+	})
+	return manager, auths[0], calls
+}
+
+// flt570FixtureN registers count credentials, in selection order, and passes
+// failure the credential each attempt used.
+func flt570FixtureN(t *testing.T, count int, failure func(auth *Auth, call int) error) (*Manager, []*Auth, *int) {
+	t.Helper()
 	withQuotaCooldownEnabled(t)
 	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
 		t.Fatalf("ShutdownLocal(): %v", errShutdown)
@@ -47,7 +61,7 @@ func flt570Fixture(t *testing.T, failure func(call int) error) (*Manager, *Auth,
 	})
 
 	ctx := context.Background()
-	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	manager := NewManager(nil, quotaAttemptIsolationSelector{}, nil)
 	manager.SetRetryConfig(0, 0, 0)
 	manager.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
 		flt570Provider: {{Name: flt570AliasModel, Alias: flt570RouteModel, Fork: true}},
@@ -69,7 +83,7 @@ func flt570Fixture(t *testing.T, failure func(call int) error) (*Manager, *Auth,
 		cliproxyexecutor.SetUpstreamAttemptModel(attemptCtx, selected.ID)
 		cliproxyexecutor.MarkUpstreamAttempt(attemptCtx)
 		if failure != nil {
-			return failure(calls)
+			return failure(auth, calls)
 		}
 		return nil
 	}
@@ -92,32 +106,38 @@ func flt570Fixture(t *testing.T, failure func(call int) error) (*Manager, *Auth,
 		},
 	})
 
-	registered, errRegister := manager.Register(WithSkipPersist(ctx), &Auth{
-		ID:       "flt570-antigravity-" + strings.ReplaceAll(t.Name(), "/", "-"),
-		Provider: flt570Provider,
-		Status:   StatusActive,
-		Metadata: map[string]any{"refresh_token": "refresh-" + t.Name()},
-	})
-	if errRegister != nil {
-		t.Fatalf("Register: %v", errRegister)
-	}
 	models := map[string]string{
 		flt570AliasModel: "MODEL_GEMINI_4_NEON_XHIGH",
 		flt570SentModel:  "MODEL_GEMINI_4_NEON_HIGH",
 	}
 	groups := map[string]map[string]int{"gemini-4-neon": {"high": 65536, "xhigh": 65536}}
-	if !StoreAntigravityModelCatalog(ctx, registered, models, groups, nil) {
-		t.Fatalf("StoreAntigravityModelCatalog = false")
+	auths := make([]*Auth, 0, count)
+	for i := 0; i < count; i++ {
+		// quotaAttemptIsolationSelector picks the lowest id first.
+		suffix := fmt.Sprintf("%d-%s", i, strings.ReplaceAll(t.Name(), "/", "-"))
+		registered, errRegister := manager.Register(WithSkipPersist(ctx), &Auth{
+			ID:       "flt570-antigravity-" + suffix,
+			Provider: flt570Provider,
+			Status:   StatusActive,
+			Metadata: map[string]any{"refresh_token": "refresh-" + suffix},
+		})
+		if errRegister != nil {
+			t.Fatalf("Register: %v", errRegister)
+		}
+		if !StoreAntigravityModelCatalog(ctx, registered, models, groups, nil) {
+			t.Fatalf("StoreAntigravityModelCatalog = false")
+		}
+		registry.GetGlobalRegistry().RegisterClient(registered.ID, flt570Provider, []*registry.ModelInfo{
+			{ID: flt570RouteModel},
+			{ID: flt570AliasModel},
+			{ID: flt570SentModel},
+		})
+		id := registered.ID
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		manager.RefreshSchedulerEntry(id)
+		auths = append(auths, registered)
 	}
-	registry.GetGlobalRegistry().RegisterClient(registered.ID, flt570Provider, []*registry.ModelInfo{
-		{ID: flt570RouteModel},
-		{ID: flt570AliasModel},
-		{ID: flt570SentModel},
-	})
-	id := registered.ID
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
-	manager.RefreshSchedulerEntry(id)
-	return manager, registered, &calls
+	return manager, auths, &calls
 }
 
 func flt570Run(manager *Manager, stream bool) error {
@@ -170,9 +190,10 @@ func flt570CredentialBlocked(t *testing.T, manager *Manager, authID string) bool
 	return auth.Unavailable || auth.NextRetryAfter.After(time.Now())
 }
 
-// Item 1: Google's generic 404 NOT_FOUND fails that request only. Before the
-// fix it put the sent variant into a 12 h model cooldown, so the next request
-// got 429 model_cooldown without reaching the upstream.
+// Item 1: Google's generic 404 NOT_FOUND fails that request only (with one
+// credential there is nothing to fall through to). Before the fix it put the
+// sent variant into a 12 h model cooldown, so the next request got 429
+// model_cooldown without reaching the upstream.
 func TestFLT570EntityNotFound404FailsOnlyThatRequest(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		name := "execute"
@@ -206,6 +227,42 @@ func TestFLT570EntityNotFound404FailsOnlyThatRequest(t *testing.T) {
 			}
 			if *calls != 2 {
 				t.Fatalf("upstream calls = %d, want 2", *calls)
+			}
+		})
+	}
+}
+
+// Review S1: the generic 404 is not a request fault. Google also sends it when
+// one account lacks a model another account has, so the request must still fall
+// through to the next credential, and neither credential cools down.
+func TestFLT570EntityNotFound404FallsThroughToNextCredential(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "execute"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			used := make(map[string]int)
+			var first string
+			manager, auths, calls := flt570FixtureN(t, 2, func(auth *Auth, _ int) error {
+				used[auth.ID]++
+				if auth.ID == first {
+					return &lateVariantStatusError{code: http.StatusNotFound, msg: flt570EntityNotFoundBody}
+				}
+				return nil
+			})
+			first = auths[0].ID
+
+			if errRun := flt570Run(manager, stream); errRun != nil {
+				t.Fatalf("request error = %v, want the second credential to serve it", errRun)
+			}
+			if *calls != 2 || used[auths[0].ID] != 1 || used[auths[1].ID] != 1 {
+				t.Fatalf("upstream calls = %d, per credential %v, want one 404 then one success", *calls, used)
+			}
+			for _, auth := range auths {
+				if cooling := flt570CoolingModels(t, manager, auth.ID); len(cooling) != 0 {
+					t.Fatalf("%s cooled %v, want none", auth.ID, cooling)
+				}
 			}
 		})
 	}

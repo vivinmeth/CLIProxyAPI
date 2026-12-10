@@ -171,10 +171,12 @@ instead: `sessionbindings` stores a key holding NUL, invalid UTF-8 or its `~tmx-
 marker plus base64url, and every other key as it is.
 
 Google entity-not-found 404 (FLT-570): a 404 whose body is Google's generic `Requested entity was
-not found.` (RPC `NOT_FOUND`, no model named) is a request fault: that request fails, with no retry
-and no model or credential cooldown. Upstream gave such 404s the 12-hour model cooldown, which took
-Antigravity's only Neon credential out for every agent after one bad turn. The classifier is
-`clienterror.IsGoogleEntityNotFound` (`client_error_tmx.go`, one hook in `IsRequestFault`). A 404
-that names a missing model (`model_not_found`) keeps upstream's cooldown. Upstream failure log lines
+not found.` (RPC `NOT_FOUND`, no model named) starts no model or credential cooldown. Upstream gave
+it the 12-hour model cooldown, which took Antigravity's only Neon credential out for every agent
+after one bad turn. It is not a request fault: Google also sends it when one account lacks a model
+another has, so the request still falls through to the next credential; with one credential, that
+request fails. The classifier is `clienterror.IsGoogleEntityNotFound` (`client_error_tmx.go`),
+hooked into `isRequestScopedNotFoundResultError` (`conductor_cooldown.go`), never `IsRequestFault`.
+A 404 that names a missing model (`model_not_found`) keeps upstream's cooldown. Upstream failure log lines
 name the variant the executor sent, with the conductor's candidate beside it
 (`model=gemini-4-neon-high candidate=gemini-4-neon-xhigh`; `tmx_upstream_failure_log.go`).
