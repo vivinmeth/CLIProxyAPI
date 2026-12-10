@@ -128,6 +128,9 @@ func IsRequestFault(status int, err error) bool {
 	if err != nil && (IsItemNotPersisted(err.Error()) || IsOpenAIPolicyBlockError(err) || IsGeminiFilterBlockError(err) || IsClaudePolicyRefusalError(err)) {
 		return true
 	}
+	if IsGoogleEntityNotFound(status, err) { // tmx: FLT-570
+		return true
+	}
 	switch status {
 	case http.StatusBadRequest,
 		http.StatusConflict,

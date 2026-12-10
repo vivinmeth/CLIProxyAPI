@@ -4251,6 +4251,7 @@ func warnLogUpstreamFailure(ctx context.Context, entry *log.Entry, provider, mod
 			entry = log.NewEntry(log.StandardLogger())
 		}
 	}
+	model = tmxUpstreamFailureLogModel(ctx, model) // tmx: FLT-570
 	authIdent := formatAuthIdentity(auth, provider)
 	errSummary := safeErrorDiagnosticForLog(err)
 	duration = duration.Round(time.Millisecond)
