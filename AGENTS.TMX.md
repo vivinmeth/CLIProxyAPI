@@ -40,6 +40,18 @@ working:
   (`TMX_ANALYTICS_DSN`), fed by `tmx_archive.analytics_journal` written in the same transaction as
   ingest/replace/delete and capture. Routes `/tmx/analytics/{status,backfill,search}`;
   `/tmx/archive/conversation` reads from it when the session is extracted. `../wiki/analytics.md`.
+  Worker config: `TMX_ANALYTICS_EXPENSIVE_TIMEOUT` defaults to `30s`,
+  `TMX_ANALYTICS_EXTENDED_TIMEOUT` to `5m`, and `TMX_ANALYTICS_DEADLINE_DEFERRALS` to `3`.
+  Durations use Go syntax, must be positive and at most the enclosing `30m` budget; the first
+  must be below `30m`. Invalid values use defaults. If extended is no larger than the first,
+  it uses `30m`. The cap accepts 1..100. Settings are read once per worker, so restart to apply.
+  After its own deadline, an expensive unit retries with the extended budget. On the Nth
+  deadline it goes to `failed`, before its selected journal rows are acknowledged. The source
+  stays in the archive for requeue. Stops, enclosing budget expiry, other deferrals and unknown
+  commits do not count. Raw mirrors and full request reconciliation keep their existing budgets.
+  Counts are per kind/ref in memory, cleared after successful or terminal finalization; a restart
+  resets them. Separate durable counts would need journal schema or other DB bookkeeping.
+  The session transaction shape is unchanged (per-chunk resume is FLT-1202).
 - **PR ingest + review verdicts** (`internal/tmx/archive/pullrequests.go`, `analytics_prs.go`,
   `review.go`; routes in `internal/api/server_management_tmx_review.go`): PRs stored raw and
   versioned in `tmx_archive.pull_request*`, extracted to analytics `prs` / `pr_*`.

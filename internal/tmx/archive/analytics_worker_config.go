@@ -1,0 +1,31 @@
+package archive
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Analytics uses environment configuration like the archive itself. Read once per worker.
+func workerLimitsFromEnv() workerLimits {
+	l := defaultWorkerLimits
+	duration := func(key string, fallback time.Duration) time.Duration {
+		if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv(key))); err == nil && d > 0 && d <= l.legacy {
+			return d
+		}
+		return fallback
+	}
+	l.expensive = duration("TMX_ANALYTICS_EXPENSIVE_TIMEOUT", l.expensive)
+	if l.expensive >= l.legacy {
+		l.expensive = defaultWorkerLimits.expensive
+	}
+	l.extended = duration("TMX_ANALYTICS_EXTENDED_TIMEOUT", l.extended)
+	if l.extended <= l.expensive {
+		l.extended = l.legacy
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_DEADLINE_DEFERRALS"))); err == nil && n >= 1 && n <= 100 {
+		l.deadlineDeferrals = n
+	}
+	return l
+}

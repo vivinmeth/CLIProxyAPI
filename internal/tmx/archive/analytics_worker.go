@@ -12,18 +12,32 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	log "github.com/sirupsen/logrus"
 )
 
-type workerLimits struct{ legacy, raw, expensive, finalize, deferFor time.Duration }
+type workerLimits struct {
+	legacy, raw, expensive, extended, finalize, deferFor time.Duration
+	deadlineDeferrals                                    int
+}
 
-var defaultWorkerLimits = workerLimits{30 * time.Minute, 15 * time.Second, 30 * time.Second, 10 * time.Second, 60 * time.Second}
+var defaultWorkerLimits = workerLimits{
+	legacy: 30 * time.Minute, raw: 15 * time.Second, expensive: 30 * time.Second,
+	extended: 5 * time.Minute, finalize: 10 * time.Second, deferFor: 60 * time.Second,
+	deadlineDeferrals: 3,
+}
+
+type journalRef struct{ kind, ref string }
 
 type workerState struct {
-	limits                                                                 *workerLimits // immutable once run starts; shortened only by owned tests
+	configOnce                                                             sync.Once
+	configured                                                             workerLimits
+	deadlineDeferrals                                                      map[journalRef]int // step's mutex owns this; resets on restart
+	limits                                                                 *workerLimits      // immutable once run starts; shortened only by owned tests
 	stopping                                                               atomic.Bool
 	passes, completedAt, deferred, unknown, unknownKinds, finalizeFailures atomic.Int64
 	phase, finalizeCode                                                    atomic.Value // fixed safe codes only
@@ -36,7 +50,16 @@ func (an *analytics) limits() workerLimits {
 	if an.worker.limits != nil {
 		return *an.worker.limits
 	}
-	return defaultWorkerLimits
+	an.worker.configOnce.Do(func() { an.worker.configured = workerLimitsFromEnv() })
+	return an.worker.configured
+}
+
+func (an *analytics) unitBudget(u *journalUnit) time.Duration {
+	e := u.entries[0]
+	if an.worker.deadlineDeferrals[journalRef{e.kind, e.ref}] > 0 {
+		return an.limits().extended
+	}
+	return an.limits().expensive
 }
 func (an *analytics) phase(code string) {
 	an.worker.phaseAt.Store(time.Now().Unix())
@@ -107,10 +130,12 @@ const (
 
 // A unit owns exactly these selected entries, even if a newer same-ref row arrives during work.
 type journalUnit struct {
-	entries   []journalEntry
-	outcome   journalOutcome
-	err       error
-	proxyKeys []string
+	entries           []journalEntry
+	outcome           journalOutcome
+	err               error
+	proxyKeys         []string
+	parent            context.Context // the enclosing maintenance budget, distinct from this unit's deadline
+	deadlineExhausted bool
 }
 
 // A failed COMMIT may have committed. It must be replayed without acknowledging or consuming
@@ -249,6 +274,16 @@ func makeUnits(entries []journalEntry) map[string][]*journalUnit {
 
 func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 	e := u.entries[0]
+	key := journalRef{e.kind, e.ref}
+	limited := false
+	for _, kind := range expensiveKinds {
+		limited = limited || e.kind == kind && kind != "requests_truncate"
+	}
+	if limited && an.worker.deadlineDeferrals[key] >= an.limits().deadlineDeferrals {
+		// A failed finalize must retry the terminal record, never the expensive write.
+		u.outcome, u.err, u.deadlineExhausted = workFailed, context.DeadlineExceeded, true
+		return
+	}
 	refs := make([]string, 0, len(u.entries))
 	seen := map[string]bool{}
 	for _, entry := range u.entries {
@@ -292,7 +327,8 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 	}
 	u.err = err
 	// Only a definite error becomes workFailed, the one outcome that consumes an attempt and,
-	// at the ceiling, dead-letters and acknowledges. That includes a COMMIT the server rejected
+	// at the ceiling, dead-letters and acknowledges. Exhausted own deadlines also take that
+	// terminal path below. Definite errors include a COMMIT the server rejected
 	// (commitRejected: it rolled back). An unknown COMMIT or a lost connection is retained like
 	// a deferral: not_before moves by deferFor, attempts stay unchanged, and it never reaches
 	// the ceiling.
@@ -308,6 +344,22 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 		u.outcome = workUnknownCommit
 	default:
 		u.outcome = workFailed
+	}
+	parent := u.parent
+	if parent == nil {
+		parent = an.ctx
+	}
+	if limited && u.outcome == workDeferred && ctx.Err() == context.DeadlineExceeded &&
+		(parent == nil || parent.Err() == nil) && !an.worker.stopping.Load() &&
+		(an.ctx == nil || an.ctx.Err() == nil) {
+		if an.worker.deadlineDeferrals == nil {
+			an.worker.deadlineDeferrals = make(map[journalRef]int)
+		}
+		an.worker.deadlineDeferrals[key]++
+		if an.worker.deadlineDeferrals[key] >= an.limits().deadlineDeferrals {
+			u.outcome, u.deadlineExhausted = workFailed, true
+			log.WithFields(log.Fields{"kind": e.kind, "ref": e.ref}).Warn("tmx analytics: unit deadline deferrals exhausted")
+		}
 	}
 }
 
@@ -390,8 +442,9 @@ func (an *analytics) step() (bool, error) {
 			unitCtx := legacyCtx
 			unitCancel := func() {}
 			if kind != "requests_truncate" {
-				unitCtx, unitCancel = context.WithTimeout(legacyCtx, an.limits().expensive)
+				unitCtx, unitCancel = context.WithTimeout(legacyCtx, an.unitBudget(u))
 			}
+			u.parent = legacyCtx
 			an.executeUnit(unitCtx, u)
 			unitCancel()
 			an.keepLinkDirt(u)
@@ -414,7 +467,7 @@ func (an *analytics) keepLinkDirt(u *journalUnit) {
 			an.markLinks(e.kind, e.ref)
 		}
 	}
-	if u.outcome == workFailed {
+	if u.outcome == workFailed && !u.deadlineExhausted {
 		an.setErr(safeWorkerError("work", u.err))
 	}
 }
@@ -474,7 +527,7 @@ func (an *analytics) finalizeWork(ctx context.Context, units []*journalUnit) err
 					unknownIDs = append(unknownIDs, id)
 				}
 			case workFailed:
-				if e.attempts+1 >= maxAttempts {
+				if u.deadlineExhausted || e.attempts+1 >= maxAttempts {
 					failedIDs = append(failedIDs, id)
 					failedKinds = append(failedKinds, e.kind)
 					failedRefs = append(failedRefs, e.ref)
@@ -594,6 +647,18 @@ func (an *analytics) finalizeWork(ctx context.Context, units []*journalUnit) err
 	an.worker.deferred.Add(deferredCount)
 	an.worker.unknown.Add(unknownCount)
 	for _, u := range units {
+		terminal := u.deadlineExhausted
+		if u.outcome == workFailed && !terminal {
+			terminal = true
+			for _, e := range u.entries {
+				terminal = terminal && e.attempts+1 >= maxAttempts
+			}
+		}
+		if u.outcome == workCompleted || terminal {
+			for _, e := range u.entries {
+				delete(an.worker.deadlineDeferrals, journalRef{e.kind, e.ref})
+			}
+		}
 		if u.outcome == workCompleted && u.entries[0].kind == "proxy" {
 			an.extracted.Add(1)
 		}
