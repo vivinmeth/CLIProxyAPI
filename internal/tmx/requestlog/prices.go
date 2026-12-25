@@ -261,8 +261,9 @@ const pricingInputs = `md5(concat_ws('|', t.provider, t.model, t.uncached_input,
 
 // writePrices stores the cost columns of already-written rows, only where they are still unpriced
 // and their pricing inputs are what was priced (a row changed meanwhile is left for the next
-// pass). It runs as a bulk update: the analytics trigger journals one reconcile instead of an
-// entry per row (tmx_archive.analytics_journal_requests reads tmx.analytics_bulk).
+// pass). It runs as a bulk update (tmx_archive.analytics_journal_requests reads
+// tmx.analytics_bulk): a batch of at most pricesBatch rows stays under the trigger's per-row
+// limit, so it journals an entry per changed row and none when nothing changed.
 func (s *Store) writePrices(ctx context.Context, ids []int64, fps []string, rows []Row, at time.Time) error {
 	n := len(ids)
 	inp, cr, cw, out, tot := make([]*float64, n), make([]*float64, n), make([]*float64, n), make([]*float64, n), make([]*float64, n)

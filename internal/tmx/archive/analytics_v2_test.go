@@ -224,9 +224,10 @@ func TestPackUploadKeepsUnindexedSpoolAndSweeps(t *testing.T) {
 	}
 }
 
-// The request log's pricing pass is a bulk update: it journals one full reconcile, not an entry
-// per row, and analytics still ends up with the prices.
-func TestPricingPassJournalsOneReconcile(t *testing.T) {
+// The request log's pricing pass is a bulk update of at most 2,000 rows a statement, under the
+// trigger's per-row limit: it journals each priced row, never a full reconcile (FLT-1216), and
+// analytics still ends up with the prices.
+func TestPricingPassJournalsPricedRows(t *testing.T) {
 	a, an := openTestAnalytics(t)
 	rl := requestlog.Default()
 	ctx := context.Background()
@@ -243,12 +244,30 @@ func TestPricingPassJournalsOneReconcile(t *testing.T) {
 	var perRow, reconcile int
 	_ = a.db.QueryRow(`SELECT count(*) FILTER (WHERE kind = 'request'), count(*) FILTER (WHERE kind = 'requests_truncate')
 		FROM `+journalTable).Scan(&perRow, &reconcile)
-	if perRow != 0 || reconcile != 1 {
+	if perRow != 5 || reconcile != 0 {
 		t.Fatalf("journal: %d request entries, %d reconciles", perRow, reconcile)
 	}
 	drain(t, an)
 	if n := count(t, an, `SELECT count(*) FROM requests WHERE cost_usd = 4`); n != 5 {
 		t.Fatalf("analytics priced rows = %d", n)
+	}
+
+	// Two statements (2,000 rows, then 1): still one entry per row.
+	if _, err := rl.DB().Exec(`INSERT INTO tmx.requests (ts, outcome, provider, model, uncached_input, total_tokens)
+		SELECT now(), 'success', 'anthropic', 'claude-opus-5-5', 1000000, 1000000 FROM generate_series(1, 2001)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`DELETE FROM ` + journalTable); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := rl.PricePending(ctx, false); err != nil || n != 2001 {
+		t.Fatalf("priced %d (%v)", n, err)
+	}
+	_ = a.db.QueryRow(`SELECT count(*) FILTER (WHERE kind = 'request'), count(*) FILTER (WHERE kind = 'requests_truncate')
+		FROM `+journalTable).Scan(&perRow, &reconcile)
+	t.Logf("pricing 2,001 rows: %d request entries, %d reconciles", perRow, reconcile)
+	if perRow != 2001 || reconcile != 0 {
+		t.Fatalf("journal after 2,001 priced rows: %d request entries, %d reconciles", perRow, reconcile)
 	}
 }
 

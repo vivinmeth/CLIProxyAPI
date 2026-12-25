@@ -40,6 +40,9 @@ working:
   (`TMX_ANALYTICS_DSN`), fed by `tmx_archive.analytics_journal` written in the same transaction as
   ingest/replace/delete and capture. Routes `/tmx/analytics/{status,backfill,search}`;
   `/tmx/archive/conversation` reads from it when the session is extracted. `../wiki/analytics.md`.
+  The `tmx.requests` trigger journals a bulk statement (`tmx.analytics_bulk = 'on'`: pricing,
+  the billing backfill every start runs) by rows changed: none for 0, a `request` entry each up
+  to 5,000, one `requests_truncate` above that; TRUNCATE always queues one (FLT-1216).
   Worker config: `TMX_ANALYTICS_EXPENSIVE_TIMEOUT` defaults to `30s`,
   `TMX_ANALYTICS_EXTENDED_TIMEOUT` to `5m`, and `TMX_ANALYTICS_DEADLINE_DEFERRALS` to `3`.
   Durations use Go syntax, must be positive and at most the enclosing `30m` budget; the first

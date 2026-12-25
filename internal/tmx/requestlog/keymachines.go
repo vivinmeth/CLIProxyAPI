@@ -140,8 +140,11 @@ func (s *Store) backfillBilling() {
 	}
 }
 
-// bulkExec runs a many-row update as a bulk update: the analytics trigger journals one reconcile
-// instead of an entry per row (see writePrices).
+// BackfillBillingForTest runs the billing / account backfill that Open starts, synchronously (tests).
+func (s *Store) BackfillBillingForTest() { s.backfillBilling() }
+
+// bulkExec runs a many-row update as a bulk update: the analytics trigger journals nothing when no
+// row changed, an entry per row up to its limit, and one reconcile above it (see writePrices).
 func (s *Store) bulkExec(ctx context.Context, stmt string, args ...any) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

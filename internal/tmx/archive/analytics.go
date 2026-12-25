@@ -465,9 +465,18 @@ func (an *analytics) buildDeferredIndexes() {
 	log.Infof("tmx analytics: trigram index built in %s", time.Since(start).Round(time.Second))
 }
 
+// bulkJournalRows is the most rows a bulk statement (tmx.analytics_bulk = 'on') journals one entry
+// each; a larger one journals a full reconcile instead.
+const bulkJournalRows = 5000
+
 // installRequestTriggers journals every inserted, updated or deleted tmx.requests row (statement
 // triggers with transition tables), in the writer's own transaction. Needs the journal in the same
 // database as tmx.requests (prod: one DB).
+//
+// The function reads only the transition table each trigger already declares (new_rows on INSERT
+// and UPDATE, old_rows on DELETE), so replacing it is safe while older triggers or writers run.
+// Per-row entries key on the row's id after the statement: no writer changes tmx.requests.id (a
+// BIGSERIAL key outside every UPDATE and upsert column list), so new ids are the changed rows.
 func installRequestTriggers(ctx context.Context, db *sql.DB, table string) error {
 	var ok bool
 	if err := db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, journalTable).Scan(&ok); err != nil {
@@ -478,14 +487,33 @@ func installRequestTriggers(ctx context.Context, db *sql.DB, table string) error
 	}
 	stmts := []string{
 		`CREATE OR REPLACE FUNCTION ` + schema + `.analytics_journal_requests() RETURNS trigger LANGUAGE plpgsql AS $$
-				BEGIN
-			-- Bulk updates (the request log's pricing pass) journal one full reconcile, not a row
-			-- each: hundreds of thousands of entries would hold live usage back.
-						-- One entry per statement (never skipped because one is pending: a reconcile already
+		DECLARE
+			n bigint;
+		BEGIN
+			-- One entry per statement (never skipped because one is pending: a reconcile already
 			-- running would miss this statement's rows); a step collapses them into one reconcile.
-			IF TG_OP = 'TRUNCATE' OR (TG_OP = 'UPDATE' AND current_setting('tmx.analytics_bulk', true) = 'on') THEN
+			IF TG_OP = 'TRUNCATE' THEN
 				INSERT INTO ` + journalTable + ` (kind, ref) VALUES ('requests_truncate', '*');
-			ELSIF TG_OP = 'DELETE' THEN
+				RETURN NULL;
+			END IF;
+			-- Bulk statements (the request log's pricing pass, the billing backfill at every start)
+			-- journal nothing when they change nothing, a row each up to the limit, and one full
+			-- reconcile above it: hundreds of thousands of entries would hold live usage back.
+			-- Counting stops at the first row past the limit.
+			IF current_setting('tmx.analytics_bulk', true) = 'on' THEN
+				IF TG_OP = 'DELETE' THEN
+					SELECT count(*) INTO n FROM (SELECT 1 FROM old_rows LIMIT ` + fmt.Sprint(bulkJournalRows+1) + `) s;
+				ELSE
+					SELECT count(*) INTO n FROM (SELECT 1 FROM new_rows LIMIT ` + fmt.Sprint(bulkJournalRows+1) + `) s;
+				END IF;
+				IF n = 0 THEN
+					RETURN NULL;
+				ELSIF n > ` + fmt.Sprint(bulkJournalRows) + ` THEN
+					INSERT INTO ` + journalTable + ` (kind, ref) VALUES ('requests_truncate', '*');
+					RETURN NULL;
+				END IF;
+			END IF;
+			IF TG_OP = 'DELETE' THEN
 				INSERT INTO ` + journalTable + ` (kind, ref) SELECT 'request', id::text FROM old_rows;
 			ELSE
 				INSERT INTO ` + journalTable + ` (kind, ref) SELECT 'request', id::text FROM new_rows;
