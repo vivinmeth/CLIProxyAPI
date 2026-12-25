@@ -54,6 +54,17 @@ working:
   replay and resets its count under the worker lock. A restart resets all counts. Separate
   durable counts would need journal schema or other DB bookkeeping.
   The session transaction shape is unchanged (per-chunk resume is FLT-1202).
+  `TMX_ANALYTICS_RAW_INTERVAL` defaults to `30s` (positive Go duration, at most `30m`;
+  invalid values use the default, read once per worker). After that interval since a raw
+  turn finished, the next maintenance-unit boundary selects fresh request/exchange IDs
+  and finalizes them before more maintenance. Each raw class keeps its own `15s` budget,
+  selection has a fresh `15s` budget, and finalization keeps `10s`, all independent of the
+  enclosing maintenance deadline. Units run serially without interruption. A session
+  can delay the next raw start by interval + its extended budget (`30s + 5m` by default),
+  then up to `55s` for raw selection, both classes and acknowledgment. Full request
+  reconciliation remains one `30m` unit: yielding its streaming snapshot could overwrite
+  newer raw updates after acknowledgment. Its exceptional gap is interval + `30m`,
+  plus raw turn overhead. Whole-table link/attribution refresh remains unchanged.
 - **PR ingest + review verdicts** (`internal/tmx/archive/pullrequests.go`, `analytics_prs.go`,
   `review.go`; routes in `internal/api/server_management_tmx_review.go`): PRs stored raw and
   versioned in `tmx_archive.pull_request*`, extracted to analytics `prs` / `pr_*`.

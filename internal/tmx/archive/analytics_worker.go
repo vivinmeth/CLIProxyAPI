@@ -1,7 +1,7 @@
 package archive
 
-// Serial journal execution with exact selected-ID outcomes. Raw work is finalized before
-// legacy maintenance; analytics writes and primary acknowledgments are separate commits.
+// Serial journal execution with exact selected-ID outcomes. Raw turns also run between
+// maintenance units; analytics writes and primary acknowledgments are separate commits.
 import (
 	"context"
 	"database/sql"
@@ -21,12 +21,12 @@ import (
 )
 
 type workerLimits struct {
-	legacy, raw, expensive, extended, finalize, deferFor time.Duration
-	deadlineDeferrals                                    int
+	legacy, raw, rawInterval, expensive, extended, finalize, deferFor time.Duration
+	deadlineDeferrals                                                 int
 }
 
 var defaultWorkerLimits = workerLimits{
-	legacy: 30 * time.Minute, raw: 15 * time.Second, expensive: 30 * time.Second,
+	legacy: 30 * time.Minute, raw: 15 * time.Second, rawInterval: 30 * time.Second, expensive: 30 * time.Second,
 	extended: 5 * time.Minute, finalize: 10 * time.Second, deferFor: 60 * time.Second,
 	deadlineDeferrals: 3,
 }
@@ -246,9 +246,18 @@ var expensiveKinds = []string{"session", "proxy", "requests_truncate", "thread",
 // Ten non-session windows (including unknown kinds) sum to journalBatch; session retains its
 // sessionBatch ceiling. Explicit ordering applies inside each class and over the result.
 func (an *analytics) selectWork(ctx context.Context) ([]journalEntry, error) {
+	return an.selectJournalClasses(ctx, `'request','exchange','proxy','requests_truncate','thread','commit',
+			'prompt','attachment','pull_request','session','?'`)
+}
+
+func (an *analytics) selectRawWork(ctx context.Context) ([]journalEntry, error) {
+	return an.selectJournalClasses(ctx, `'request','exchange'`)
+}
+
+// classes is a fixed SQL list from the two selectors above, never external input.
+func (an *analytics) selectJournalClasses(ctx context.Context, classes string) ([]journalEntry, error) {
 	rows, err := an.a.db.QueryContext(ctx, `WITH classes AS (
-		SELECT unnest(ARRAY['request','exchange','proxy','requests_truncate','thread','commit',
-			'prompt','attachment','pull_request','session','?']) AS kind
+		SELECT unnest(ARRAY[`+classes+`]) AS kind
 	) SELECT j.id, j.kind, j.ref, j.attempts FROM classes c CROSS JOIN LATERAL (
 		SELECT id, kind, ref, attempts FROM `+journalTable+`
 		WHERE (kind = c.kind OR (c.kind = '?' AND kind NOT IN
@@ -379,10 +388,39 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 	}
 }
 
-// Raw classes have reserved selection windows and commit their bookkeeping first. Only
-// then does the serial worker enter legacy maintenance. Full request reconciliation keeps
-// its original 30-minute context, and link/attribution refresh keeps its lifecycle context.
-// Those whole-table operations can still delay a subsequent raw turn.
+// rawTurn finalizes only the selected raw IDs, with fresh lifecycle-rooted budgets even
+// when the maintenance context has expired. Callers hold the worker lock throughout.
+func (an *analytics) rawTurn(classes map[string][]*journalUnit) ([]*journalUnit, error) {
+	var raw []*journalUnit
+	for _, kind := range []string{"request", "exchange"} {
+		if len(classes[kind]) == 0 {
+			continue
+		}
+		u := &journalUnit{}
+		for _, group := range classes[kind] {
+			u.entries = append(u.entries, group.entries...)
+		}
+		raw = append(raw, u)
+		if an.ctx.Err() != nil || an.worker.stopping.Load() {
+			break
+		}
+		an.phase("raw")
+		unitCtx, unitCancel := context.WithTimeout(an.ctx, an.limits().raw)
+		an.executeUnit(unitCtx, u)
+		unitCancel()
+		an.keepLinkDirt(u)
+	}
+	if err := an.finalizePhase(raw); err != nil {
+		return raw, err
+	}
+	return raw, nil
+}
+
+// Raw classes have reserved windows and commit their bookkeeping first, then again at
+// due boundaries between serial maintenance units. A running unit is never interrupted:
+// an extended session can delay the next turn by its full budget. Full reconciliation
+// retains its 30-minute budget and snapshot (interleaving its batches could overwrite a
+// raw update after acknowledgment). Whole-table link/attribution refresh is unchanged.
 func (an *analytics) step() (bool, error) {
 	an.mu.Lock()
 	defer an.mu.Unlock()
@@ -416,31 +454,31 @@ func (an *analytics) step() (bool, error) {
 		return false, nil
 	}
 
-	var raw []*journalUnit
-	for _, kind := range []string{"request", "exchange"} {
-		// Selection bounds this batch by IDs, including duplicate refs.
-		if len(classes[kind]) == 0 {
-			continue
-		}
-		u := &journalUnit{}
-		for _, group := range classes[kind] {
-			u.entries = append(u.entries, group.entries...)
-		}
-		raw = append(raw, u)
-		if ctx.Err() != nil || an.worker.stopping.Load() {
-			break
-		}
-		an.phase("raw")
-		unitCtx, unitCancel := context.WithTimeout(ctx, an.limits().raw)
-		an.executeUnit(unitCtx, u)
-		unitCancel()
-		an.keepLinkDirt(u)
-	}
-	if err = an.finalizePhase(raw); err != nil {
+	raw, err := an.rawTurn(classes)
+	if err != nil {
 		return false, err
 	}
-	if err = an.boundary(ctx, "raw_finalized"); err != nil {
+	// Preserve the once-per-step startup boundary used by owned integration tests.
+	if err = an.boundary(an.ctx, "raw_finalized"); err != nil {
 		return false, safeWorkerError("raw_boundary", err)
+	}
+	lastRaw := time.Now()
+	// Fresh selection sees requests arriving during this maintenance pass, without
+	// selecting its still-unacknowledged maintenance IDs a second time.
+	interleave := func() error {
+		if an.worker.stopping.Load() || an.ctx.Err() != nil || time.Since(lastRaw) < an.limits().rawInterval {
+			return nil
+		}
+		an.phase("select_raw")
+		rawCtx, rawCancel := context.WithTimeout(an.ctx, an.limits().raw)
+		fresh, errSelect := an.selectRawWork(rawCtx)
+		rawCancel()
+		if errSelect != nil {
+			return safeWorkerError("select_raw", errSelect)
+		}
+		_, errTurn := an.rawTurn(makeUnits(fresh))
+		lastRaw = time.Now()
+		return errTurn
 	}
 
 	// Keep the legacy whole reconcile first in maintenance, with the full original budget.
@@ -448,10 +486,11 @@ func (an *analytics) step() (bool, error) {
 	legacyCtx, legacyCancel := context.WithTimeout(an.ctx, an.limits().legacy)
 	defer legacyCancel()
 	var legacy []*journalUnit
+	var rawErr error
 	for _, kind := range []string{"requests_truncate", "thread", "commit", "prompt", "attachment", "pull_request", "session", "proxy"} {
 		for _, u := range classes[kind] {
 			legacy = append(legacy, u)
-			if legacyCtx.Err() != nil || an.worker.stopping.Load() {
+			if rawErr != nil || legacyCtx.Err() != nil || an.worker.stopping.Load() {
 				continue
 			}
 			an.phase("maintenance")
@@ -464,10 +503,16 @@ func (an *analytics) step() (bool, error) {
 			an.executeUnit(unitCtx, u)
 			unitCancel()
 			an.keepLinkDirt(u)
+			// Also check after the last unit, or the one that exhausts legacyCtx.
+			// A raw failure stops admission, but completed maintenance still finalizes.
+			rawErr = interleave()
 		}
 	}
 	if err = an.finalizePhase(legacy); err != nil {
 		return false, err
+	}
+	if rawErr != nil {
+		return false, rawErr
 	}
 	an.worker.passes.Add(1)
 	an.worker.completedAt.Store(time.Now().Unix())

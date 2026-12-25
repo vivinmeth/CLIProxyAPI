@@ -16,6 +16,7 @@ func workerLimitsFromEnv() workerLimits {
 		}
 		return fallback
 	}
+	l.rawInterval = duration("TMX_ANALYTICS_RAW_INTERVAL", l.rawInterval)
 	l.expensive = duration("TMX_ANALYTICS_EXPENSIVE_TIMEOUT", l.expensive)
 	if l.expensive >= l.legacy {
 		l.expensive = defaultWorkerLimits.expensive
