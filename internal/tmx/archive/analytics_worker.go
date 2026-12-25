@@ -26,6 +26,9 @@ type workerLimits struct {
 	// legacy budget so a large table finishes in one pass instead of deferring and restarting.
 	reconcile         time.Duration
 	deadlineDeferrals int
+	// rawWindows caps the raw windows (journalBatch/10 refs per raw class each) one raw turn
+	// drains; the raw budget bounds the turn's time as well (see rawTurn).
+	rawWindows int
 }
 
 // defaultReconcileBudget gives prod's 6.56M-row tmx.requests (FLT-1216) 2x headroom at 109k
@@ -39,8 +42,12 @@ const maxReconcileBudget = 24 * time.Hour
 var defaultWorkerLimits = workerLimits{
 	legacy: 30 * time.Minute, raw: 15 * time.Second, rawInterval: 30 * time.Second, expensive: 30 * time.Second,
 	extended: 5 * time.Minute, finalize: 10 * time.Second, deferFor: 60 * time.Second,
-	reconcile: defaultReconcileBudget, deadlineDeferrals: 3,
+	reconcile: defaultReconcileBudget, deadlineDeferrals: 3, rawWindows: defaultRawWindows,
 }
+
+// defaultRawWindows lets one raw turn copy up to 2,000 refs per raw class (FLT-1216: one 100-ref
+// window per turn left an update backlog ahead of new requests for hours).
+const defaultRawWindows = 20
 
 type journalRef struct{ kind, ref string }
 
@@ -258,22 +265,29 @@ var expensiveKinds = []string{"session", "proxy", "requests_truncate", "thread",
 // sessionBatch ceiling. Explicit ordering applies inside each class and over the result.
 func (an *analytics) selectWork(ctx context.Context) ([]journalEntry, error) {
 	return an.selectJournalClasses(ctx, `'request','exchange','proxy','requests_truncate','thread','commit',
-			'prompt','attachment','pull_request','session','?'`)
+			'prompt','attachment','pull_request','session','?'`, "")
 }
 
-func (an *analytics) selectRawWork(ctx context.Context) ([]journalEntry, error) {
-	return an.selectJournalClasses(ctx, `'request','exchange'`)
+// selectRawWork selects one raw window: up to journalBatch/10 ready IDs per raw class, oldest
+// first, or newest first when newest is set (see rawTurn).
+func (an *analytics) selectRawWork(ctx context.Context, newest bool) ([]journalEntry, error) {
+	order := ""
+	if newest {
+		order = " DESC"
+	}
+	return an.selectJournalClasses(ctx, `'request','exchange'`, order)
 }
 
-// classes is a fixed SQL list from the two selectors above, never external input.
-func (an *analytics) selectJournalClasses(ctx context.Context, classes string) ([]journalEntry, error) {
+// classes and order are fixed SQL from the selectors above, never external input. order picks
+// which IDs each class window takes; the result is in ID order either way.
+func (an *analytics) selectJournalClasses(ctx context.Context, classes, order string) ([]journalEntry, error) {
 	rows, err := an.a.db.QueryContext(ctx, `WITH classes AS (
 		SELECT unnest(ARRAY[`+classes+`]) AS kind
 	) SELECT j.id, j.kind, j.ref, j.attempts FROM classes c CROSS JOIN LATERAL (
 		SELECT id, kind, ref, attempts FROM `+journalTable+`
 		WHERE (kind = c.kind OR (c.kind = '?' AND kind NOT IN
 			('request','exchange','proxy','requests_truncate','thread','commit','prompt','attachment','pull_request','session')))
-		AND (not_before IS NULL OR not_before <= now()) ORDER BY id
+		AND (not_before IS NULL OR not_before <= now()) ORDER BY id`+order+`
 		LIMIT CASE WHEN c.kind = 'session' THEN $1::bigint ELSE $2::bigint END
 	) j ORDER BY j.id`, sessionBatch, journalBatch/10)
 	if err != nil {
@@ -399,9 +413,70 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 	}
 }
 
-// rawTurn finalizes only the selected raw IDs, with fresh lifecycle-rooted budgets even
-// when the maintenance context has expired. Callers hold the worker lock throughout.
-func (an *analytics) rawTurn(classes map[string][]*journalUnit) ([]*journalUnit, error) {
+// rawTurn drains raw windows, each finalizing only its own selected IDs, with fresh
+// lifecycle-rooted budgets even when the maintenance context has expired. Callers hold the
+// worker lock throughout.
+//
+// The first window takes each raw class's newest ready IDs, later windows the oldest
+// (FLT-1216): a large backlog of journaled updates (a bulk statement journals up to
+// bulkJournalRows refs per event) then delays fresh requests by at most one turn, whatever its
+// size, while the oldest refs still drain every turn that has time for a second window. Order
+// is safe because both raw mirrors copy the source row's state at copy time (upsert, or delete
+// when gone): a newer entry synced first leaves its older same-ref entries as separate
+// obligations, which re-copy current state later. seed is the step's own selection; it is
+// used as the first window when no raw class filled its window there, since it then already
+// holds every ready raw ID and a newest selection would return the same rows.
+//
+// Another window starts only while the last one completed every unit, filled a class window
+// (more may be ready), the turn has run fewer than rawWindows windows, and the elapsed time
+// plus the slowest window so far stays within the raw budget. Each window keeps the per-class
+// and selection budgets one window always had; a window admitted near the budget's end can
+// therefore run past it, by at most one window's budgets. Any failed, deferred or unknown
+// outcome ends the turn, so an outage touches no more refs per turn than before.
+func (an *analytics) rawTurn(seed map[string][]*journalUnit) ([]*journalUnit, error) {
+	l := an.limits()
+	start := time.Now()
+	var all []*journalUnit
+	var slowest time.Duration
+	for window := 0; window < max(l.rawWindows, 1); window++ {
+		if an.ctx.Err() != nil || an.worker.stopping.Load() {
+			break
+		}
+		began := time.Now()
+		classes := seed
+		if window > 0 || seed == nil || rawWindowFull(seed) {
+			an.phase("select_raw")
+			selectCtx, selectCancel := context.WithTimeout(an.ctx, l.raw)
+			entries, err := an.selectRawWork(selectCtx, window == 0)
+			selectCancel()
+			if err != nil {
+				return all, safeWorkerError("select_raw", err)
+			}
+			classes = makeUnits(entries)
+		}
+		units := an.rawWindow(classes)
+		all = append(all, units...)
+		if err := an.finalizePhase(units); err != nil {
+			return all, err
+		}
+		if !rawWindowFull(classes) {
+			break
+		}
+		for _, u := range units {
+			if u.outcome != workCompleted {
+				return all, nil
+			}
+		}
+		slowest = max(slowest, time.Since(began))
+		if time.Since(start)+slowest > l.raw {
+			break
+		}
+	}
+	return all, nil
+}
+
+// rawWindow copies one window's raw classes, one unit per class, each on its own raw budget.
+func (an *analytics) rawWindow(classes map[string][]*journalUnit) []*journalUnit {
 	var raw []*journalUnit
 	for _, kind := range []string{"request", "exchange"} {
 		if len(classes[kind]) == 0 {
@@ -421,14 +496,27 @@ func (an *analytics) rawTurn(classes map[string][]*journalUnit) ([]*journalUnit,
 		unitCancel()
 		an.keepLinkDirt(u)
 	}
-	if err := an.finalizePhase(raw); err != nil {
-		return raw, err
+	return raw
+}
+
+// rawWindowFull reports whether a raw class filled its selection window, so more of it may be
+// ready behind the selected IDs.
+func rawWindowFull(classes map[string][]*journalUnit) bool {
+	for _, kind := range []string{"request", "exchange"} {
+		n := 0
+		for _, u := range classes[kind] {
+			n += len(u.entries)
+		}
+		if n >= journalBatch/10 {
+			return true
+		}
 	}
-	return raw, nil
+	return false
 }
 
 // Raw classes have reserved windows and commit their bookkeeping first, then again at
-// due boundaries between serial maintenance units. A running unit is never interrupted:
+// due boundaries between serial maintenance units; each raw turn drains several windows,
+// newest first (rawTurn). A running unit is never interrupted:
 // an extended session can delay the next turn by its full budget. Full reconciliation
 // runs as one unit with its own budget (reconcile, default 2h) and snapshot (interleaving
 // its batches could overwrite a raw update after acknowledgment). Whole-table
@@ -481,14 +569,7 @@ func (an *analytics) step() (bool, error) {
 		if an.worker.stopping.Load() || an.ctx.Err() != nil || time.Since(lastRaw) < an.limits().rawInterval {
 			return nil
 		}
-		an.phase("select_raw")
-		rawCtx, rawCancel := context.WithTimeout(an.ctx, an.limits().raw)
-		fresh, errSelect := an.selectRawWork(rawCtx)
-		rawCancel()
-		if errSelect != nil {
-			return safeWorkerError("select_raw", errSelect)
-		}
-		_, errTurn := an.rawTurn(makeUnits(fresh))
+		_, errTurn := an.rawTurn(nil)
 		lastRaw = time.Now()
 		return errTurn
 	}

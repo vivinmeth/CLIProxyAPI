@@ -32,5 +32,8 @@ func workerLimitsFromEnv() workerLimits {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_DEADLINE_DEFERRALS"))); err == nil && n >= 1 && n <= 100 {
 		l.deadlineDeferrals = n
 	}
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_RAW_WINDOWS"))); err == nil && n >= 1 && n <= 100 {
+		l.rawWindows = n
+	}
 	return l
 }

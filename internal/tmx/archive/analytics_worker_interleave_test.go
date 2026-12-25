@@ -101,14 +101,32 @@ func newInterleaveFixture(t *testing.T) *interleaveFixture {
 			r := &interleaveRows{}
 			switch {
 			case strings.HasPrefix(q, "WITH classes AS"):
+				// Honour each class's LIMIT and window order, like the real lateral selection.
 				r.cols = []string{"id", "kind", "ref", "attempts"}
 				rawOnly := strings.Contains(q, "ARRAY['request','exchange']")
+				newest := strings.Contains(q, "ORDER BY id DESC")
 				entries := slices.Clone(f.journal)
-				slices.SortFunc(entries, func(a, b journalEntry) int { return int(a.id - b.id) })
-				for _, e := range entries {
-					if !rawOnly || e.kind == "request" || e.kind == "exchange" {
-						r.data = append(r.data, []driver.Value{e.id, e.kind, e.ref, int64(e.attempts)})
+				slices.SortFunc(entries, func(a, b journalEntry) int {
+					if newest {
+						return int(b.id - a.id)
 					}
+					return int(a.id - b.id)
+				})
+				taken := map[string]int64{}
+				var picked []journalEntry
+				for _, e := range entries {
+					limit := args[1].Value.(int64)
+					if e.kind == "session" {
+						limit = args[0].Value.(int64)
+					}
+					if (!rawOnly || e.kind == "request" || e.kind == "exchange") && taken[e.kind] < limit {
+						taken[e.kind]++
+						picked = append(picked, e)
+					}
+				}
+				slices.SortFunc(picked, func(a, b journalEntry) int { return int(a.id - b.id) })
+				for _, e := range picked {
+					r.data = append(r.data, []driver.Value{e.id, e.kind, e.ref, int64(e.attempts)})
 				}
 			case strings.HasPrefix(q, `SELECT "id", "model" FROM tmx.requests WHERE id = ANY`):
 				r.cols = []string{"id", "model"}

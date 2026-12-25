@@ -63,12 +63,22 @@ working:
   The session transaction shape is unchanged (per-chunk resume is FLT-1202).
   `TMX_ANALYTICS_RAW_INTERVAL` defaults to `30s` (positive Go duration, at most `30m`;
   invalid values use the default, read once per worker). After that interval since a raw
-  turn finished, the next maintenance-unit boundary selects fresh request/exchange IDs
-  and finalizes them before more maintenance. Each raw class keeps its own `15s` budget,
-  selection has a fresh `15s` budget, and finalization keeps `10s`, all independent of the
-  enclosing maintenance deadline. Units run serially without interruption. A session
-  can delay the next raw start by interval + its extended budget (`30s + 5m` by default),
-  then up to `55s` for raw selection, both classes and acknowledgment. Full request
+  turn finished, the next maintenance-unit boundary runs a raw turn before more maintenance.
+  A raw turn (the step's first one too) drains windows of up to 100 ready IDs per raw
+  class, each finalized (exact acknowledgments) before the next is selected (FLT-1216 P3).
+  The first window takes the newest IDs, later ones the oldest, so a bulk update backlog
+  (up to 5,000 journaled refs per trigger event) delays fresh requests by at most one turn
+  and still drains. Both raw mirrors copy the source row's current state (upsert, or delete
+  when gone), so this order is safe: older same-ref entries stay and re-copy later.
+  Another window starts only while the last one completed every unit, filled a class
+  window, fewer than `TMX_ANALYTICS_RAW_WINDOWS` windows ran (default `20`, accepts
+  1..100, read once per worker), and elapsed time plus the slowest window so far fits the
+  `15s` raw budget. Any failed, deferred or unknown outcome ends the turn. Each window keeps
+  the old per-window budgets: each raw class `15s`, selection a fresh `15s`, finalization
+  `10s`, all independent of the enclosing maintenance deadline. Units run serially without
+  interruption. A session can delay the next raw start by interval + its extended budget
+  (`30s + 5m` by default); a raw turn then takes up to `15s` plus one window's `55s`
+  (selection, both classes and acknowledgment). Full request
   reconciliation remains one unit: yielding its streaming snapshot could overwrite
   newer raw updates after acknowledgment. It runs first, on its own budget
   `TMX_ANALYTICS_RECONCILE_TIMEOUT` (default `2h`, positive Go duration up to `24h`; invalid
