@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -30,11 +31,12 @@ func rowRange(first, n int64) []int64 {
 }
 
 // 5,000 journaled updates of mirrored rows (a bulk statement journals up to bulkJournalRows refs
-// per event) sit ahead of 50 new requests. The new requests must land in the first turn, also
-// when a slow database fits only one window per turn, and the backlog must still drain with
-// every journal ID acknowledged exactly once.
+// per event) sit ahead of 50 new requests, the newest journal IDs. The new requests must land in
+// the first turn, also when TMX_ANALYTICS_RAW_WINDOWS=1 allows no keyset window (the newest and
+// seed windows always run), and the backlog must still drain with every journal ID
+// acknowledged exactly once.
 func TestWorkerFreshRequestsBeatUpdateBacklog(t *testing.T) {
-	for _, tc := range []struct{ name, windows string }{{"one_window_per_turn", "1"}, {"default_windows", ""}} {
+	for _, tc := range []struct{ name, windows string }{{"newest_and_seed_only", "1"}, {"default_windows", ""}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMX_ANALYTICS_RAW_WINDOWS", tc.windows)
 			f := newInterleaveFixture(t)
@@ -97,7 +99,7 @@ func TestWorkerFreshRequestsBeatUpdateBacklog(t *testing.T) {
 }
 
 // One turn drains more than one 100-ref window within its budget: the newest window first,
-// then the oldest IDs.
+// then the seed (oldest IDs), then a keyset window after the seed's last ID.
 func TestWorkerRawTurnDrainsSeveralWindows(t *testing.T) {
 	f := newInterleaveFixture(t)
 	f.queueRequests(1, rowRange(1, 250), "synthetic")
@@ -120,10 +122,75 @@ func TestWorkerRawTurnDrainsSeveralWindows(t *testing.T) {
 	if f.acked[0] != 151 || f.acked[100] != 1 || f.acked[200] != 101 {
 		t.Fatalf("window order: newest first, then oldest: acked[0]=%d acked[100]=%d acked[200]=%d", f.acked[0], f.acked[100], f.acked[200])
 	}
+	if !slices.Equal(f.keysetAfter, []int64{100}) {
+		t.Fatalf("keyset cursors %v, want the seed's last ID 100", f.keysetAfter)
+	}
 }
 
-// The turn admits no window predicted to end past the raw budget: a window taking 60% of it
-// leaves no room for a second.
+// 50,000 queued request refs and no exchanges, plus 20 fresh ones: the fresh refs land in turn 1
+// through one bounded newest scan, an unfiltered walk of at most journalBatch rows (no WHERE, so
+// a sparse or absent class cannot make it walk the backlog), and the seed still drains.
+func TestWorkerFreshRequestsSkewedJournal(t *testing.T) {
+	f := newInterleaveFixture(t)
+	backlog := rowRange(1, 50000)
+	f.queueRequests(1, backlog, "v2")
+	for _, row := range backlog {
+		f.mirrored[row] = "v1"
+	}
+	fresh := rowRange(100001, 20)
+	f.queueRequests(50001, fresh, "new")
+	if _, err := f.an.step(); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range fresh {
+		if f.mirrored[row] != "new" {
+			t.Fatalf("fresh row %d not mirrored in turn 1", row)
+		}
+	}
+	for id := int64(50001); id <= 50020; id++ {
+		if !slices.Contains(f.acked, id) {
+			t.Fatalf("fresh journal id %d not acknowledged in turn 1", id)
+		}
+	}
+	for id := int64(1); id <= 100; id++ {
+		if !slices.Contains(f.acked, id) {
+			t.Fatalf("seed journal id %d not acknowledged in turn 1", id)
+		}
+	}
+	if len(f.newestQueries) != 1 || f.newestLimits[0] > journalBatch || strings.Contains(f.newestQueries[0], "WHERE") {
+		t.Fatalf("newest scans=%d limits=%v, want one unfiltered scan of at most %d rows: %q", len(f.newestQueries), f.newestLimits, journalBatch, f.newestQueries)
+	}
+}
+
+// A newest selection that fails or outlasts its budget never costs the seed: the turn copies
+// the oldest window as before P3.
+func TestWorkerRawTurnNewestFallsBackToSeed(t *testing.T) {
+	for _, mode := range []string{"fail", "hang"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newInterleaveFixture(t)
+			l := workerLimitsFromEnv()
+			l.raw = 300 * time.Millisecond
+			f.an.worker.limits = &l
+			f.newest = mode
+			f.queueRequests(1, rowRange(1, 250), "synthetic")
+			if _, err := f.an.step(); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.newestQueries) != 1 {
+				t.Fatalf("newest scans=%d, want 1", len(f.newestQueries))
+			}
+			if len(f.acked) < 100 || f.acked[0] != 1 || f.acked[99] != 100 {
+				t.Fatalf("seed not copied after the newest selection failed: acked %d, first %v", len(f.acked), f.acked[:min(len(f.acked), 3)])
+			}
+			if mode == "fail" && len(f.acked) != 250 {
+				t.Fatalf("keyset windows did not follow the seed: acked %d of 250", len(f.acked))
+			}
+		})
+	}
+}
+
+// The turn admits no keyset window predicted to end past the raw budget: the newest and seed
+// windows always run, and at 60% of the budget each leave no room for a third.
 func TestWorkerRawTurnStopsAtBudget(t *testing.T) {
 	f := newInterleaveFixture(t)
 	l := workerLimitsFromEnv()
@@ -141,8 +208,8 @@ func TestWorkerRawTurnStopsAtBudget(t *testing.T) {
 	if _, err := f.an.step(); err != nil {
 		t.Fatal(err)
 	}
-	if windows != 1 || len(f.acked) != 100 {
-		t.Fatalf("windows=%d acked=%d, want one window of 100", windows, len(f.acked))
+	if windows != 2 || len(f.acked) != 200 {
+		t.Fatalf("windows=%d acked=%d, want the newest and seed windows of 100 each", windows, len(f.acked))
 	}
 }
 

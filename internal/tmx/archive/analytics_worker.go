@@ -265,35 +265,85 @@ var expensiveKinds = []string{"session", "proxy", "requests_truncate", "thread",
 // sessionBatch ceiling. Explicit ordering applies inside each class and over the result.
 func (an *analytics) selectWork(ctx context.Context) ([]journalEntry, error) {
 	return an.selectJournalClasses(ctx, `'request','exchange','proxy','requests_truncate','thread','commit',
-			'prompt','attachment','pull_request','session','?'`, "")
+			'prompt','attachment','pull_request','session','?'`)
 }
 
-// selectRawWork selects one raw window: up to journalBatch/10 ready IDs per raw class, oldest
-// first, or newest first when newest is set (see rawTurn).
-func (an *analytics) selectRawWork(ctx context.Context, newest bool) ([]journalEntry, error) {
-	order := ""
-	if newest {
-		order = " DESC"
+func (an *analytics) selectRawWork(ctx context.Context) ([]journalEntry, error) {
+	return an.selectJournalClasses(ctx, `'request','exchange'`)
+}
+
+var rawKinds = []string{"request", "exchange"}
+
+// newestRawScan bounds the newest-first raw selection to this many journal rows of any kind.
+const newestRawScan = journalBatch
+
+// selectNewestRaw takes up to journalBatch/10 ready IDs per raw class from the newest
+// newestRawScan journal rows, newest first. The scan has no WHERE clause: kind and readiness
+// are computed per row and filtered here, so its cost is a primary-key walk of newestRawScan
+// rows, whatever the backlog's size or kind mix (the journal's only index is its id key). Raw
+// entries older than that window wait for the seed and keyset windows (rawTurn).
+func (an *analytics) selectNewestRaw(ctx context.Context) ([]journalEntry, error) {
+	rows, err := an.a.db.QueryContext(ctx, `SELECT id, kind, ref, attempts, not_before IS NULL OR not_before <= now()
+		FROM `+journalTable+` ORDER BY id DESC LIMIT $1`, newestRawScan)
+	if err != nil {
+		return nil, err
 	}
-	return an.selectJournalClasses(ctx, `'request','exchange'`, order)
+	taken := map[string]int{}
+	var entries []journalEntry
+	for rows.Next() {
+		var e journalEntry
+		var ready bool
+		if err = rows.Scan(&e.id, &e.kind, &e.ref, &e.attempts, &ready); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if ready && (e.kind == "request" || e.kind == "exchange") && taken[e.kind] < journalBatch/10 {
+			taken[e.kind]++
+			entries = append(entries, e)
+		}
+	}
+	if err = closeRows(rows); err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
+	return entries, nil
 }
 
-// classes and order are fixed SQL from the selectors above, never external input. order picks
-// which IDs each class window takes; the result is in ID order either way.
-func (an *analytics) selectJournalClasses(ctx context.Context, classes, order string) ([]journalEntry, error) {
+// selectRawAfter is an oldest-first raw window that resumes each listed class after its own
+// cursor (keyset), so later windows never walk again over IDs a turn already passed.
+func (an *analytics) selectRawAfter(ctx context.Context, kinds []string, after []int64) ([]journalEntry, error) {
+	rows, err := an.a.db.QueryContext(ctx, `SELECT j.id, j.kind, j.ref, j.attempts
+		FROM unnest($1::text[], $2::bigint[]) AS c(kind, after) CROSS JOIN LATERAL (
+			SELECT id, kind, ref, attempts FROM `+journalTable+`
+			WHERE kind = c.kind AND id > c.after AND (not_before IS NULL OR not_before <= now())
+			ORDER BY id LIMIT $3
+		) j ORDER BY j.id`, pgTextArray(kinds), pgInt64Array(after), journalBatch/10)
+	if err != nil {
+		return nil, err
+	}
+	return scanJournal(rows)
+}
+
+// classes is a fixed SQL list from the two selectors above, never external input.
+func (an *analytics) selectJournalClasses(ctx context.Context, classes string) ([]journalEntry, error) {
 	rows, err := an.a.db.QueryContext(ctx, `WITH classes AS (
 		SELECT unnest(ARRAY[`+classes+`]) AS kind
 	) SELECT j.id, j.kind, j.ref, j.attempts FROM classes c CROSS JOIN LATERAL (
 		SELECT id, kind, ref, attempts FROM `+journalTable+`
 		WHERE (kind = c.kind OR (c.kind = '?' AND kind NOT IN
 			('request','exchange','proxy','requests_truncate','thread','commit','prompt','attachment','pull_request','session')))
-		AND (not_before IS NULL OR not_before <= now()) ORDER BY id`+order+`
+		AND (not_before IS NULL OR not_before <= now()) ORDER BY id
 		LIMIT CASE WHEN c.kind = 'session' THEN $1::bigint ELSE $2::bigint END
 	) j ORDER BY j.id`, sessionBatch, journalBatch/10)
 	if err != nil {
 		return nil, err
 	}
+	return scanJournal(rows)
+}
+
+func scanJournal(rows *sql.Rows) ([]journalEntry, error) {
 	var entries []journalEntry
+	var err error
 	for rows.Next() {
 		var e journalEntry
 		if err = rows.Scan(&e.id, &e.kind, &e.ref, &e.attempts); err != nil {
@@ -417,68 +467,163 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 // lifecycle-rooted budgets even when the maintenance context has expired. Callers hold the
 // worker lock throughout.
 //
-// The first window takes each raw class's newest ready IDs, later windows the oldest
-// (FLT-1216): a large backlog of journaled updates (a bulk statement journals up to
-// bulkJournalRows refs per event) then delays fresh requests by at most one turn, whatever its
-// size, while the oldest refs still drain every turn that has time for a second window. Order
-// is safe because both raw mirrors copy the source row's state at copy time (upsert, or delete
-// when gone): a newer entry synced first leaves its older same-ref entries as separate
-// obligations, which re-copy current state later. seed is the step's own selection; it is
-// used as the first window when no raw class filled its window there, since it then already
-// holds every ready raw ID and a newest selection would return the same rows.
+// seed is the oldest-first raw window: the step's own selection, or for an interleaved turn a
+// fresh one taken here. The seed window always runs, as the only window did before FLT-1216
+// P3. When a raw class filled its seed window (a backlog), up to three kinds of window run:
 //
-// Another window starts only while the last one completed every unit, filled a class window
-// (more may be ready), the turn has run fewer than rawWindows windows, and the elapsed time
-// plus the slowest window so far stays within the raw budget. Each window keeps the per-class
-// and selection budgets one window always had; a window admitted near the budget's end can
-// therefore run past it, by at most one window's budgets. Any failed, deferred or unknown
-// outcome ends the turn, so an outage touches no more refs per turn than before.
+//  1. newest: selectNewestRaw's bounded scan of the newest journal rows. It runs first, so the
+//     newest ready raw IDs (fresh requests, unless more than journalBatch/10 newer raw entries
+//     of their class or more than newestRawScan newer journal rows sit above them) do not wait
+//     behind a backlog of journaled updates (a bulk statement journals up to bulkJournalRows
+//     refs per event). If it fails or times out, the turn goes on with the seed.
+//  2. seed: minus the IDs the newest window acknowledged.
+//  3. keyset: oldest-first windows that resume after the seed's last ID, only for classes
+//     that filled their previous window.
+//
+// Order is safe because both raw mirrors copy the source row's state at copy time (upsert, or
+// delete when gone): a newer entry synced first leaves its older same-ref entries as separate
+// obligations, which re-copy current state later.
+//
+// A keyset window starts only while the last window completed every unit, the turn has run
+// fewer than rawWindows windows (the newest and seed windows count, and always run), and the
+// elapsed time plus the slowest window so far stays within the raw budget. Each window keeps
+// the per-class and selection budgets one window always had, so a turn can run past the raw
+// budget by the windows it must run plus one admitted late. Any failed, deferred or unknown
+// outcome ends the turn, so an outage touches no more than one window's refs per turn.
 func (an *analytics) rawTurn(seed map[string][]*journalUnit) ([]*journalUnit, error) {
 	l := an.limits()
 	start := time.Now()
+	running := func() bool { return an.ctx.Err() == nil && !an.worker.stopping.Load() }
+	if seed == nil {
+		an.phase("select_raw")
+		selectCtx, selectCancel := context.WithTimeout(an.ctx, l.raw)
+		fresh, err := an.selectRawWork(selectCtx)
+		selectCancel()
+		if err != nil {
+			return nil, safeWorkerError("select_raw", err)
+		}
+		seed = makeUnits(fresh)
+	}
+	// Each class's keyset cursor starts after its last seed ID; only full classes continue.
+	var active []string
+	var after []int64
+	for _, kind := range rawKinds {
+		n, last := 0, int64(0)
+		for _, u := range seed[kind] {
+			for _, e := range u.entries {
+				n++
+				last = max(last, e.id)
+			}
+		}
+		if n >= journalBatch/10 {
+			active, after = append(active, kind), append(after, last)
+		}
+	}
+
 	var all []*journalUnit
 	var slowest time.Duration
-	for window := 0; window < max(l.rawWindows, 1); window++ {
-		if an.ctx.Err() != nil || an.worker.stopping.Load() {
-			break
-		}
-		began := time.Now()
-		classes := seed
-		if window > 0 || seed == nil || rawWindowFull(seed) {
-			an.phase("select_raw")
-			selectCtx, selectCancel := context.WithTimeout(an.ctx, l.raw)
-			entries, err := an.selectRawWork(selectCtx, window == 0)
-			selectCancel()
-			if err != nil {
-				return all, safeWorkerError("select_raw", err)
-			}
-			classes = makeUnits(entries)
-		}
+	windows := 0
+	// run executes and finalizes one window; false ends the turn.
+	run := func(classes map[string][]*journalUnit, began time.Time) (bool, error) {
+		windows++
 		units := an.rawWindow(classes)
 		all = append(all, units...)
 		if err := an.finalizePhase(units); err != nil {
-			return all, err
-		}
-		if !rawWindowFull(classes) {
-			break
+			return false, err
 		}
 		for _, u := range units {
 			if u.outcome != workCompleted {
-				return all, nil
+				return false, nil
 			}
 		}
 		slowest = max(slowest, time.Since(began))
-		if time.Since(start)+slowest > l.raw {
-			break
+		return true, nil
+	}
+
+	if len(active) > 0 && running() {
+		began := time.Now()
+		an.phase("select_raw")
+		selectCtx, selectCancel := context.WithTimeout(an.ctx, l.raw)
+		newest, err := an.selectNewestRaw(selectCtx)
+		selectCancel()
+		switch {
+		case err != nil:
+			log.WithField("error", safeWorkerError("select_newest", err).Error()).Warn("tmx analytics: newest raw selection failed, using the oldest window")
+		case len(newest) > 0:
+			ok, errRun := run(makeUnits(newest), began)
+			if errRun != nil || !ok {
+				return all, errRun
+			}
+			done := map[int64]bool{}
+			for _, e := range newest {
+				done[e.id] = true
+			}
+			seed = withoutIDs(seed, done)
+		}
+	}
+	if !running() {
+		return all, nil
+	}
+	if ok, err := run(seed, time.Now()); err != nil || !ok {
+		return all, err
+	}
+	for len(active) > 0 && windows < l.rawWindows && running() && time.Since(start)+slowest <= l.raw {
+		began := time.Now()
+		an.phase("select_raw")
+		selectCtx, selectCancel := context.WithTimeout(an.ctx, l.raw)
+		entries, err := an.selectRawAfter(selectCtx, active, after)
+		selectCancel()
+		if err != nil {
+			// The seed window, all a turn did before P3, has run; the next turn resumes.
+			log.WithField("error", safeWorkerError("select_keyset", err).Error()).Warn("tmx analytics: keyset raw selection failed, ending the raw turn")
+			return all, nil
+		}
+		classes := makeUnits(entries)
+		var nextActive []string
+		var nextAfter []int64
+		for i, kind := range active {
+			n, last := 0, after[i]
+			for _, u := range classes[kind] {
+				for _, e := range u.entries {
+					n++
+					last = max(last, e.id)
+				}
+			}
+			if n >= journalBatch/10 {
+				nextActive, nextAfter = append(nextActive, kind), append(nextAfter, last)
+			}
+		}
+		active, after = nextActive, nextAfter
+		if ok, errRun := run(classes, began); errRun != nil || !ok {
+			return all, errRun
 		}
 	}
 	return all, nil
 }
 
+// withoutIDs drops the given journal IDs from a window's units, keeping first-ID order.
+func withoutIDs(classes map[string][]*journalUnit, ids map[int64]bool) map[string][]*journalUnit {
+	kept := map[string][]*journalUnit{}
+	for kind, us := range classes {
+		for _, u := range us {
+			left := &journalUnit{}
+			for _, e := range u.entries {
+				if !ids[e.id] {
+					left.entries = append(left.entries, e)
+				}
+			}
+			if len(left.entries) > 0 {
+				kept[kind] = append(kept[kind], left)
+			}
+		}
+	}
+	return kept
+}
+
 // rawWindow copies one window's raw classes, one unit per class, each on its own raw budget.
 func (an *analytics) rawWindow(classes map[string][]*journalUnit) []*journalUnit {
 	var raw []*journalUnit
-	for _, kind := range []string{"request", "exchange"} {
+	for _, kind := range rawKinds {
 		if len(classes[kind]) == 0 {
 			continue
 		}
@@ -499,24 +644,9 @@ func (an *analytics) rawWindow(classes map[string][]*journalUnit) []*journalUnit
 	return raw
 }
 
-// rawWindowFull reports whether a raw class filled its selection window, so more of it may be
-// ready behind the selected IDs.
-func rawWindowFull(classes map[string][]*journalUnit) bool {
-	for _, kind := range []string{"request", "exchange"} {
-		n := 0
-		for _, u := range classes[kind] {
-			n += len(u.entries)
-		}
-		if n >= journalBatch/10 {
-			return true
-		}
-	}
-	return false
-}
-
 // Raw classes have reserved windows and commit their bookkeeping first, then again at
-// due boundaries between serial maintenance units; each raw turn drains several windows,
-// newest first (rawTurn). A running unit is never interrupted:
+// due boundaries between serial maintenance units; under a backlog each raw turn drains
+// several windows, the newest IDs first (rawTurn). A running unit is never interrupted:
 // an extended session can delay the next turn by its full budget. Full reconciliation
 // runs as one unit with its own budget (reconcile, default 2h) and snapshot (interleaving
 // its batches could overwrite a raw update after acknowledgment). Whole-table

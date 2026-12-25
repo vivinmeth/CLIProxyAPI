@@ -66,19 +66,25 @@ working:
   turn finished, the next maintenance-unit boundary runs a raw turn before more maintenance.
   A raw turn (the step's first one too) drains windows of up to 100 ready IDs per raw
   class, each finalized (exact acknowledgments) before the next is selected (FLT-1216 P3).
-  The first window takes the newest IDs, later ones the oldest, so a bulk update backlog
-  (up to 5,000 journaled refs per trigger event) delays fresh requests by at most one turn
-  and still drains. Both raw mirrors copy the source row's current state (upsert, or delete
-  when gone), so this order is safe: older same-ref entries stay and re-copy later.
-  Another window starts only while the last one completed every unit, filled a class
-  window, fewer than `TMX_ANALYTICS_RAW_WINDOWS` windows ran (default `20`, accepts
-  1..100, read once per worker), and elapsed time plus the slowest window so far fits the
-  `15s` raw budget. Any failed, deferred or unknown outcome ends the turn. Each window keeps
-  the old per-window budgets: each raw class `15s`, selection a fresh `15s`, finalization
-  `10s`, all independent of the enclosing maintenance deadline. Units run serially without
-  interruption. A session can delay the next raw start by interval + its extended budget
-  (`30s + 5m` by default); a raw turn then takes up to `15s` plus one window's `55s`
-  (selection, both classes and acknowledgment). Full request
+  The seed window (the oldest IDs, the step's own selection) always runs, as the one window
+  did before. When a class filled it (a backlog), a newest window runs first: one
+  unfiltered primary-key scan of the newest 1,000 journal rows of any kind (cost bounded by
+  that limit, whatever the backlog), filtered in Go to up to 100 ready IDs per raw class.
+  It prioritizes the newest ready raw IDs; refs below 100 newer ones of their class, or
+  below 1,000 newer journal rows, wait for the oldest-first windows. If it fails or times
+  out, the turn uses the seed. After the seed, keyset windows resume each full class after
+  its last ID. Both raw mirrors copy the source row's current state (upsert, or delete when
+  gone), so this order is safe: older same-ref entries stay and re-copy later. A keyset
+  window starts only while the last window completed every unit, fewer than
+  `TMX_ANALYTICS_RAW_WINDOWS` windows ran (default `20`, accepts 1..100, read once per
+  worker; the newest and seed windows count and always run), and elapsed time plus the
+  slowest window so far fits the `15s` raw budget. Any failed, deferred or unknown outcome
+  ends the turn. Each selection keeps a fresh `15s` budget, each raw class `15s` and each
+  finalization `10s`, all independent of the enclosing maintenance deadline. Units run
+  serially without interruption. A session can delay the next raw start by interval + its
+  extended budget (`30s + 5m` by default); a raw turn then takes about `15s` in normal
+  operation, and up to `110s` if every budget runs out (two selections and the newest and
+  seed windows), where one window took `55s` before. Full request
   reconciliation remains one unit: yielding its streaming snapshot could overwrite
   newer raw updates after acknowledgment. It runs first, on its own budget
   `TMX_ANALYTICS_RECONCILE_TIMEOUT` (default `2h`, positive Go duration up to `24h`; invalid

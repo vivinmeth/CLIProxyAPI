@@ -57,6 +57,11 @@ type interleaveFixture struct {
 	mirrored map[int64]string
 	acked    []int64
 	events   []string
+	// newest makes the bounded newest scan "fail" or "hang" until its context ends.
+	newest        string
+	newestQueries []string
+	newestLimits  []int64
+	keysetAfter   []int64
 }
 
 func interleaveIDs(v driver.Value) []int64 {
@@ -97,21 +102,15 @@ func newInterleaveFixture(t *testing.T) *interleaveFixture {
 			}
 			return driver.RowsAffected(1), nil
 		}},
-		query: func(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+		query: func(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 			r := &interleaveRows{}
 			switch {
 			case strings.HasPrefix(q, "WITH classes AS"):
-				// Honour each class's LIMIT and window order, like the real lateral selection.
+				// Honour each class's LIMIT, like the real lateral selection.
 				r.cols = []string{"id", "kind", "ref", "attempts"}
 				rawOnly := strings.Contains(q, "ARRAY['request','exchange']")
-				newest := strings.Contains(q, "ORDER BY id DESC")
 				entries := slices.Clone(f.journal)
-				slices.SortFunc(entries, func(a, b journalEntry) int {
-					if newest {
-						return int(b.id - a.id)
-					}
-					return int(a.id - b.id)
-				})
+				slices.SortFunc(entries, func(a, b journalEntry) int { return int(a.id - b.id) })
 				taken := map[string]int64{}
 				var picked []journalEntry
 				for _, e := range entries {
@@ -122,6 +121,45 @@ func newInterleaveFixture(t *testing.T) *interleaveFixture {
 					if (!rawOnly || e.kind == "request" || e.kind == "exchange") && taken[e.kind] < limit {
 						taken[e.kind]++
 						picked = append(picked, e)
+					}
+				}
+				slices.SortFunc(picked, func(a, b journalEntry) int { return int(a.id - b.id) })
+				for _, e := range picked {
+					r.data = append(r.data, []driver.Value{e.id, e.kind, e.ref, int64(e.attempts)})
+				}
+			case strings.HasPrefix(q, "SELECT id, kind, ref, attempts, not_before IS NULL"):
+				// The bounded newest scan: the top LIMIT journal rows of any kind.
+				f.newestQueries = append(f.newestQueries, q)
+				f.newestLimits = append(f.newestLimits, args[0].Value.(int64))
+				switch f.newest {
+				case "fail":
+					return nil, errors.New("synthetic newest selection failure")
+				case "hang":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				r.cols = []string{"id", "kind", "ref", "attempts", "ready"}
+				entries := slices.Clone(f.journal)
+				slices.SortFunc(entries, func(a, b journalEntry) int { return int(b.id - a.id) })
+				for _, e := range entries[:min(len(entries), int(args[0].Value.(int64)))] {
+					r.data = append(r.data, []driver.Value{e.id, e.kind, e.ref, int64(e.attempts), true})
+				}
+			case strings.Contains(q, "FROM unnest($1::text[], $2::bigint[]) AS c(kind, after)"):
+				// The keyset window: per listed class, IDs after its cursor, oldest first.
+				r.cols = []string{"id", "kind", "ref", "attempts"}
+				kinds := strings.Split(strings.ReplaceAll(strings.Trim(fmt.Sprint(args[0].Value), "{}"), `"`, ""), ",")
+				after := interleaveIDs(args[1].Value)
+				f.keysetAfter = append(f.keysetAfter, after...)
+				entries := slices.Clone(f.journal)
+				slices.SortFunc(entries, func(a, b journalEntry) int { return int(a.id - b.id) })
+				var picked []journalEntry
+				for i, kind := range kinds {
+					n := int64(0)
+					for _, e := range entries {
+						if e.kind == kind && e.id > after[i] && n < args[2].Value.(int64) {
+							n++
+							picked = append(picked, e)
+						}
 					}
 				}
 				slices.SortFunc(picked, func(a, b journalEntry) int { return int(a.id - b.id) })
