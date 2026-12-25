@@ -208,7 +208,8 @@ func TestWorkerRawAfterLongUnitAndExpiredMaintenance(t *testing.T) {
 			t.Setenv("TMX_ANALYTICS_RAW_INTERVAL", "1ns")
 			f := newInterleaveFixture(t)
 			l := workerLimitsFromEnv()
-			l.legacy, l.raw = 20*time.Millisecond, time.Second
+			// The reconcile has its own budget since FLT-1216's second change; expire both.
+			l.legacy, l.reconcile, l.raw = 20*time.Millisecond, 20*time.Millisecond, time.Second
 			f.an.worker.limits = &l
 			f.journal = []journalEntry{{id: 10, kind: kind, ref: "long"}}
 			var maintenance context.Context

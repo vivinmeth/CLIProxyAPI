@@ -51,7 +51,8 @@ working:
   After its own deadline, an expensive unit retries with the extended budget. On the Nth
   deadline it goes to `failed`, before its selected journal rows are acknowledged. The source
   stays in the archive for requeue. Stops, enclosing budget expiry, other deferrals and unknown
-  commits do not count. Raw mirrors and full request reconciliation keep their existing budgets.
+  commits do not count. Raw mirrors keep their existing budgets; full request reconciliation
+  has its own (below) and stays outside the cap.
   Counts are per kind/ref in memory, cleared only after successful completion or an explicit
   Backfill replay. Failed refs stay capped across new ingest/capture rows; Backfill queues each
   replay and resets its count under the worker lock. A restart resets all counts. Separate
@@ -65,9 +66,14 @@ working:
   enclosing maintenance deadline. Units run serially without interruption. A session
   can delay the next raw start by interval + its extended budget (`30s + 5m` by default),
   then up to `55s` for raw selection, both classes and acknowledgment. Full request
-  reconciliation remains one `30m` unit: yielding its streaming snapshot could overwrite
-  newer raw updates after acknowledgment. Its exceptional gap is interval + `30m`,
-  plus raw turn overhead. Whole-table link/attribution refresh remains unchanged.
+  reconciliation remains one unit: yielding its streaming snapshot could overwrite
+  newer raw updates after acknowledgment. It runs first, on its own budget
+  `TMX_ANALYTICS_RECONCILE_TIMEOUT` (default `2h`, positive Go duration up to `24h`; invalid
+  values use the default; read once per worker), not the enclosing `30m` one, which starts
+  after it for the other units (FLT-1216: a 6.56M-row pass outran `30m`, deferred and
+  restarted from the top). Past its budget it defers as before. Its exceptional gap is
+  interval + its budget, plus raw turn overhead. Whole-table link/attribution refresh
+  remains unchanged.
 - **PR ingest + review verdicts** (`internal/tmx/archive/pullrequests.go`, `analytics_prs.go`,
   `review.go`; routes in `internal/api/server_management_tmx_review.go`): PRs stored raw and
   versioned in `tmx_archive.pull_request*`, extracted to analytics `prs` / `pr_*`.

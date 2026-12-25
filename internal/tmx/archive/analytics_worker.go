@@ -22,13 +22,24 @@ import (
 
 type workerLimits struct {
 	legacy, raw, rawInterval, expensive, extended, finalize, deferFor time.Duration
-	deadlineDeferrals                                                 int
+	// reconcile bounds one full request reconciliation (requests_truncate), apart from the
+	// legacy budget so a large table finishes in one pass instead of deferring and restarting.
+	reconcile         time.Duration
+	deadlineDeferrals int
 }
+
+// defaultReconcileBudget gives prod's 6.56M-row tmx.requests (FLT-1216) 2x headroom at 109k
+// rows/min. Prod's pass at 7250e2b97 ran near 205k rows/min (about 32 minutes, just past the old
+// 30m cap); a slower database needs TMX_ANALYTICS_RECONCILE_TIMEOUT.
+const defaultReconcileBudget = 2 * time.Hour
+
+// maxReconcileBudget is the largest TMX_ANALYTICS_RECONCILE_TIMEOUT accepted.
+const maxReconcileBudget = 24 * time.Hour
 
 var defaultWorkerLimits = workerLimits{
 	legacy: 30 * time.Minute, raw: 15 * time.Second, rawInterval: 30 * time.Second, expensive: 30 * time.Second,
 	extended: 5 * time.Minute, finalize: 10 * time.Second, deferFor: 60 * time.Second,
-	deadlineDeferrals: 3,
+	reconcile: defaultReconcileBudget, deadlineDeferrals: 3,
 }
 
 type journalRef struct{ kind, ref string }
@@ -419,8 +430,9 @@ func (an *analytics) rawTurn(classes map[string][]*journalUnit) ([]*journalUnit,
 // Raw classes have reserved windows and commit their bookkeeping first, then again at
 // due boundaries between serial maintenance units. A running unit is never interrupted:
 // an extended session can delay the next turn by its full budget. Full reconciliation
-// retains its 30-minute budget and snapshot (interleaving its batches could overwrite a
-// raw update after acknowledgment). Whole-table link/attribution refresh is unchanged.
+// runs as one unit with its own budget (reconcile, default 2h) and snapshot (interleaving
+// its batches could overwrite a raw update after acknowledgment). Whole-table
+// link/attribution refresh is unchanged.
 func (an *analytics) step() (bool, error) {
 	an.mu.Lock()
 	defer an.mu.Unlock()
@@ -481,31 +493,39 @@ func (an *analytics) step() (bool, error) {
 		return errTurn
 	}
 
-	// Keep the legacy whole reconcile first in maintenance, with the full original budget.
-	// Other extraction units retain bounded individual turns and explicit outcomes.
-	legacyCtx, legacyCancel := context.WithTimeout(an.ctx, an.limits().legacy)
-	defer legacyCancel()
+	// Keep the whole reconcile first in maintenance, with its own budget (reconcile): it starts
+	// before, and does not spend, the enclosing legacy budget the other units share. A reconcile
+	// past its budget defers as before, outside the deadline cap. Other extraction units retain
+	// bounded individual turns and explicit outcomes.
 	var legacy []*journalUnit
 	var rawErr error
-	for _, kind := range []string{"requests_truncate", "thread", "commit", "prompt", "attachment", "pull_request", "session", "proxy"} {
+	run := func(u *journalUnit, parent context.Context, budget time.Duration) {
+		an.phase("maintenance")
+		unitCtx, unitCancel := context.WithTimeout(parent, budget)
+		u.parent = parent
+		an.executeUnit(unitCtx, u)
+		unitCancel()
+		an.keepLinkDirt(u)
+		// Also check after the last unit, or the one that exhausts its parent.
+		// A raw failure stops admission, but completed maintenance still finalizes.
+		rawErr = interleave()
+	}
+	for _, u := range classes["requests_truncate"] {
+		legacy = append(legacy, u)
+		if rawErr != nil || an.worker.stopping.Load() {
+			continue
+		}
+		run(u, an.ctx, an.limits().reconcile)
+	}
+	legacyCtx, legacyCancel := context.WithTimeout(an.ctx, an.limits().legacy)
+	defer legacyCancel()
+	for _, kind := range []string{"thread", "commit", "prompt", "attachment", "pull_request", "session", "proxy"} {
 		for _, u := range classes[kind] {
 			legacy = append(legacy, u)
 			if rawErr != nil || legacyCtx.Err() != nil || an.worker.stopping.Load() {
 				continue
 			}
-			an.phase("maintenance")
-			unitCtx := legacyCtx
-			unitCancel := func() {}
-			if kind != "requests_truncate" {
-				unitCtx, unitCancel = context.WithTimeout(legacyCtx, an.unitBudget(u))
-			}
-			u.parent = legacyCtx
-			an.executeUnit(unitCtx, u)
-			unitCancel()
-			an.keepLinkDirt(u)
-			// Also check after the last unit, or the one that exhausts legacyCtx.
-			// A raw failure stops admission, but completed maintenance still finalizes.
-			rawErr = interleave()
+			run(u, legacyCtx, an.unitBudget(u))
 		}
 	}
 	if err = an.finalizePhase(legacy); err != nil {

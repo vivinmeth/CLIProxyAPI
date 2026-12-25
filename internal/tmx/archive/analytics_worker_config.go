@@ -25,6 +25,10 @@ func workerLimitsFromEnv() workerLimits {
 	if l.extended <= l.expensive {
 		l.extended = l.legacy
 	}
+	// The reconcile budget stands apart from the enclosing 30m one and may exceed it.
+	if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_RECONCILE_TIMEOUT"))); err == nil && d > 0 && d <= maxReconcileBudget {
+		l.reconcile = d
+	}
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_DEADLINE_DEFERRALS"))); err == nil && n >= 1 && n <= 100 {
 		l.deadlineDeferrals = n
 	}
