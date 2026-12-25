@@ -49,8 +49,10 @@ working:
   deadline it goes to `failed`, before its selected journal rows are acknowledged. The source
   stays in the archive for requeue. Stops, enclosing budget expiry, other deferrals and unknown
   commits do not count. Raw mirrors and full request reconciliation keep their existing budgets.
-  Counts are per kind/ref in memory, cleared after successful or terminal finalization; a restart
-  resets them. Separate durable counts would need journal schema or other DB bookkeeping.
+  Counts are per kind/ref in memory, cleared only after successful completion or an explicit
+  Backfill replay. Failed refs stay capped across new ingest/capture rows; Backfill queues each
+  replay and resets its count under the worker lock. A restart resets all counts. Separate
+  durable counts would need journal schema or other DB bookkeeping.
   The session transaction shape is unchanged (per-chunk resume is FLT-1202).
 - **PR ingest + review verdicts** (`internal/tmx/archive/pullrequests.go`, `analytics_prs.go`,
   `review.go`; routes in `internal/api/server_management_tmx_review.go`): PRs stored raw and

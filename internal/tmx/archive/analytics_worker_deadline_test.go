@@ -160,11 +160,18 @@ func TestWorkerSessionDeadlineDeferralsPersistFailed(t *testing.T) {
 	if n := workerCount(t, an, `SELECT count(*) FROM `+journalTable+` WHERE id=$1`, id); n != 0 {
 		t.Fatal("terminal journal row retained")
 	}
-	if len(an.worker.deadlineDeferrals) != 0 {
-		t.Fatal("terminal finalization retained its in-memory count")
+	key := journalRef{"session", SessionKey(in.Harness, in.ExternalID)}
+	if an.worker.deadlineDeferrals[key] != l.deadlineDeferrals {
+		t.Fatal("terminal finalization lost its deadline cap")
 	}
 	var sources int
 	if err := a.db.QueryRow(`SELECT count(*) FROM tmx_archive.sessions WHERE harness=$1 AND external_id=$2`, in.Harness, in.ExternalID).Scan(&sources); err != nil || sources != 1 {
 		t.Fatalf("source not preserved: count=%d err=%v", sources, err)
+	}
+	if _, err := a.AnalyticsBackfill(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if an.worker.deadlineDeferrals[key] != 0 {
+		t.Fatal("Backfill did not clear the replayed ref's deadline cap")
 	}
 }

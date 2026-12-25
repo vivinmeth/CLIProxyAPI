@@ -1200,10 +1200,8 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 	for _, g := range commitGhosts {
 		replay = append(replay, [2]string{"commit", g})
 	}
-	for _, r := range replay {
-		if _, err = a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref) VALUES ($1, $2)`, r[0], r[1]); err != nil {
-			return nil, err
-		}
+	if err = an.replayJournal(ctx, replay); err != nil {
+		return nil, err
 	}
 	res.Replayed = len(replay)
 	n, errX := an.exchMirror.copy(ctx, `TRUE`)

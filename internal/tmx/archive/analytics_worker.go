@@ -61,6 +61,22 @@ func (an *analytics) unitBudget(u *journalUnit) time.Duration {
 	}
 	return an.limits().expensive
 }
+
+// Backfill explicitly rearms replayed refs. Queue and reset under the worker lock so a new
+// row cannot be selected while its previous deadline cap still applies. Failed inserts keep
+// their cap; ordinary ingest/capture journal writes never rearm a failed ref.
+func (an *analytics) replayJournal(ctx context.Context, refs [][2]string) error {
+	an.mu.Lock()
+	defer an.mu.Unlock()
+	for _, ref := range refs {
+		if _, err := an.a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref) VALUES ($1, $2)`, ref[0], ref[1]); err != nil {
+			return err
+		}
+		delete(an.worker.deadlineDeferrals, journalRef{ref[0], ref[1]})
+	}
+	return nil
+}
+
 func (an *analytics) phase(code string) {
 	an.worker.phaseAt.Store(time.Now().Unix())
 	an.worker.phase.Store(code)
@@ -647,14 +663,7 @@ func (an *analytics) finalizeWork(ctx context.Context, units []*journalUnit) err
 	an.worker.deferred.Add(deferredCount)
 	an.worker.unknown.Add(unknownCount)
 	for _, u := range units {
-		terminal := u.deadlineExhausted
-		if u.outcome == workFailed && !terminal {
-			terminal = true
-			for _, e := range u.entries {
-				terminal = terminal && e.attempts+1 >= maxAttempts
-			}
-		}
-		if u.outcome == workCompleted || terminal {
+		if u.outcome == workCompleted {
 			for _, e := range u.entries {
 				delete(an.worker.deadlineDeferrals, journalRef{e.kind, e.ref})
 			}
