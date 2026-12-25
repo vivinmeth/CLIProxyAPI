@@ -5,7 +5,9 @@ package archive
 // requestlog/prices.go), and per-session totals. Recreated on start so they follow the code.
 
 import (
+	"database/sql"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +33,8 @@ var analyticsViewsSQL = []string{
 	// client session id. canonical_session_id prefers the imported transcript over its proxied twin.
 	// request_links computes it; request_sessions keeps it (computing the link per row is most of
 	// the cost of session_usage / thread_usage). The worker updates request_sessions for the usage
-	// rows, sessions and exchanges each step changed (refreshLinks), and in full at start.
+	// rows, sessions and exchanges each step changed (refreshLinks), and in full, in keyset batches
+	// of linkFullBatch request ids, at start.
 	`CREATE TABLE IF NOT EXISTS request_sessions (
 		request_id           BIGINT PRIMARY KEY,
 		session_id           TEXT,
@@ -90,27 +93,46 @@ var analyticsViewsSQL = []string{
 
 // linkDirty is what changed since request_sessions was last brought up to date (run loop only).
 type linkDirty struct {
-	full     bool // rebuild every row: at start, after a bulk reconcile, or when too much changed
+	full     bool // a full pass is due or running: at start, after a bulk reconcile, or when too much changed
 	requests map[int64]bool
 	sessions map[string]bool // analytics session ids (imported "<harness>:<id>", "proxy:<key>")
 	traces   map[string]bool
+	// The full pass walks request ids in keyset batches (refreshLinkBatch). cursor is the last id
+	// it wrote (kept in state under linkCursorKey); stop is the cursor when the pass began, and
+	// wrapped is set once it passed the highest id, so the pass ends when it wraps back to stop.
+	cursor, stop    int64
+	wrapped, loaded bool // loaded: cursor read from state since start
 }
 
 // maxLinkDirty: past this many changed refs a full rebuild is cheaper than looking them up.
 const maxLinkDirty = 20000
 
+// linkCursorKey is the state key of the full pass's cursor.
+const linkCursorKey = "links_full_cursor"
+
 func (d *linkDirty) size() int { return len(d.requests) + len(d.sessions) + len(d.traces) }
 
+// reset drops the changed refs and any full pass; the pass's cursor stays.
 func (d *linkDirty) reset() {
-	d.full, d.requests, d.sessions, d.traces = false, map[int64]bool{}, map[string]bool{}, map[string]bool{}
+	d.full = false
+	d.clearRefs()
 }
+
+func (d *linkDirty) clearRefs() {
+	d.requests, d.sessions, d.traces = map[int64]bool{}, map[string]bool{}, map[string]bool{}
+}
+
+// startFull begins a full pass at the cursor. A pass already running begins again from where it
+// is, so every id is still visited after this call: the batches it already wrote may predate the
+// change that called for it.
+func (d *linkDirty) startFull() { d.full, d.stop, d.wrapped = true, d.cursor, false }
 
 // markLinks records refs whose request_sessions rows may have changed.
 func (an *analytics) markLinks(kind, ref string) {
 	d := &an.links
 	if d.requests == nil {
 		d.reset()
-		d.full = true
+		d.startFull()
 	}
 	switch kind {
 	case "request":
@@ -124,10 +146,13 @@ func (an *analytics) markLinks(kind, ref string) {
 	case "exchange":
 		d.traces[ref] = true
 	case "requests_truncate":
-		d.full = true
+		d.startFull()
 	}
 	if d.size() > maxLinkDirty {
-		d.full = true
+		// The new pass visits every row after now, so the refs it replaces can go: a long pass
+		// must not let them grow without bound.
+		d.startFull()
+		d.clearRefs()
 	}
 }
 
@@ -170,9 +195,16 @@ const linkAffected = `WITH ds AS (SELECT unnest($1::text[]) AS id),
 	UNION SELECT r.id FROM requests r WHERE r.trace_id <> '' AND r.trace_id IN (SELECT t FROM traces)
 	UNION SELECT unnest($2::bigint[])`
 
-// refreshLinks brings request_sessions up to date: the rows the last steps' changes can move, or
-// every row (force, at start, after a bulk reconcile). Only changed rows are written, so readers
-// never see it empty and a quiet step costs nothing.
+// refreshLinks brings request_sessions up to date: the rows the last steps' changes can move, and
+// while a full pass runs (force, at start, after a bulk reconcile) one batch of at most
+// linkFullBatch request ids, so no single call holds the worker for the whole table. Only changed
+// rows are written, so readers never see it empty and a quiet step costs nothing.
+//
+// Rows a pass already walked stay current through the changed refs, applied on every call before
+// the batch: a new or updated usage row is journaled and marked when its raw copy is
+// acknowledged, and a changed session or exchange marks the rows it can move (linkAffected).
+// Changes those refs cannot describe (a bulk reconcile, too many refs, refs lost to a restart)
+// start a new pass from the cursor, which visits every id once more (startFull).
 func (an *analytics) refreshLinks(force bool) {
 	if an.reqMirror == nil {
 		return
@@ -180,10 +212,21 @@ func (an *analytics) refreshLinks(force bool) {
 	d := &an.links
 	if d.requests == nil {
 		d.reset()
-		d.full = true
+		d.startFull()
+	}
+	if !d.loaded {
+		// A restart lost the refs in RAM, so a whole pass is due; it starts at the saved cursor,
+		// so ids the interrupted pass never reached go first, and wraps round to it.
+		cursor, err := an.stateInt(an.ctx, linkCursorKey)
+		if err != nil {
+			an.setErr(fmt.Errorf("read request_sessions cursor: %w", err))
+			return
+		}
+		d.cursor, d.loaded = cursor, true
+		d.startFull()
 	}
 	if force {
-		d.full = true
+		d.startFull()
 	}
 	if !d.full && d.size() == 0 {
 		return
@@ -195,19 +238,106 @@ func (an *analytics) refreshLinks(force bool) {
 		an.setErr(fmt.Errorf("refresh proxy attribution: %w", err))
 		return // keep the dirty refs so the next refresh retries
 	}
-	var err error
-	if d.full {
-		_, err = an.db.ExecContext(an.ctx, linkUpsert(`SELECT id FROM requests UNION SELECT request_id FROM request_sessions`))
-	} else {
-		err = an.updateLinks(d)
+	if d.size() > 0 {
+		if err := an.updateLinks(d); err != nil {
+			an.setErr(fmt.Errorf("refresh request_sessions: %w", err))
+			return // kept: the next refresh retries
+		}
+		d.clearRefs()
 	}
+	if !d.full {
+		log.Debugf("tmx analytics: request_sessions updated in %s", time.Since(start).Round(time.Millisecond))
+		return
+	}
+	n, err := an.refreshLinkBatch(d)
 	if err != nil {
-		an.setErr(fmt.Errorf("refresh request_sessions: %w", err))
-		return // kept: the next refresh retries
+		an.setErr(fmt.Errorf("refresh request_sessions batch: %w", err))
+		return // the cursor is unchanged: the next refresh retries this batch
 	}
-	full := d.full
-	d.reset()
-	log.Debugf("tmx analytics: request_sessions updated (full=%v) in %s", full, time.Since(start).Round(time.Millisecond))
+	log.Debugf("tmx analytics: request_sessions full batch of %d ids to %d (done=%v) in %s", n, d.cursor, !d.full,
+		time.Since(start).Round(time.Millisecond))
+}
+
+// linkBatchIDs lists the next full-pass batch: up to $3 ids in ($1, $2] from requests and
+// request_sessions (so rows of deleted requests are dropped). Each side is a bounded walk of its
+// primary key; the smallest $3 of their union are within the smallest $3 of each.
+const linkBatchIDs = `SELECT id FROM (
+	(SELECT id FROM requests WHERE id > $1 AND id <= $2 ORDER BY id LIMIT $3)
+	UNION
+	(SELECT request_id FROM request_sessions WHERE request_id > $1 AND request_id <= $2 ORDER BY request_id LIMIT $3)
+) u ORDER BY id LIMIT $3`
+
+// refreshLinkBatch writes one batch of the full pass, at most linkFullBatch ids, and moves its
+// cursor, saved in the same commit. The ids are looked up first and passed as a literal array, as
+// in updateLinks. A short segment reached the top, and the pass wraps to id 0 and goes on with
+// what is left of the batch; once wrapped, a short segment reached the pass's start: it ends.
+func (an *analytics) refreshLinkBatch(d *linkDirty) (int, error) {
+	tx, err := an.db.BeginTx(an.ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.ExecContext(an.ctx, `SET LOCAL plan_cache_mode = force_custom_plan`); err != nil {
+		return 0, err
+	}
+	cursor, wrapped, full := d.cursor, d.wrapped, true
+	var ids []int64
+	for full && len(ids) < linkFullBatch {
+		upper := int64(math.MaxInt64)
+		if wrapped {
+			upper = d.stop
+		}
+		limit := linkFullBatch - len(ids)
+		segment, err := scanLinkIDs(tx.QueryContext(an.ctx, linkBatchIDs, cursor, upper, int64(limit)))
+		if err != nil {
+			return 0, err
+		}
+		ids = append(ids, segment...)
+		if len(segment) > 0 {
+			cursor = segment[len(segment)-1]
+		}
+		if len(segment) == limit {
+			break // a full batch: more may follow
+		}
+		switch {
+		case wrapped:
+			cursor, wrapped, full = d.stop, false, false
+		case d.stop > 0:
+			cursor, wrapped = 0, true
+		default:
+			full = false // began at 0: the top is the end
+		}
+	}
+	if len(ids) > 0 {
+		if _, err = tx.ExecContext(an.ctx, linkUpsert(`SELECT unnest($1::bigint[]) AS id`), pgInt64Array(ids)); err != nil {
+			return 0, err
+		}
+	}
+	if _, err = tx.ExecContext(an.ctx, `INSERT INTO state (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, linkCursorKey, strconv.FormatInt(cursor, 10)); err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	d.cursor, d.wrapped, d.full = cursor, wrapped, full
+	return len(ids), nil
+}
+
+func scanLinkIDs(rows *sql.Rows, err error) ([]int64, error) {
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, closeRows(rows)
 }
 
 // Only fill missing labels, using the exact captured trace. Retries may produce several

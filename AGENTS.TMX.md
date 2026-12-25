@@ -91,8 +91,13 @@ working:
   values use the default; read once per worker), not the enclosing `30m` one, which starts
   after it for the other units (FLT-1216: a 6.56M-row pass outran `30m`, deferred and
   restarted from the top). Past its budget it defers as before. Its exceptional gap is
-  interval + its budget, plus raw turn overhead. Whole-table link/attribution refresh
-  remains unchanged.
+  interval + its budget, plus raw turn overhead. The full `request_sessions` refresh (at
+  start, after a reconcile, or past 20,000 changed refs) runs in keyset batches of at most
+  `linkFullBatch` (20,000) request ids per idle turn, its cursor saved in analytics `state`
+  (`links_full_cursor`) in the batch's commit (FLT-1241: one statement held the worker 30+
+  minutes). Each turn applies the changed refs first, so rows the pass already wrote stay
+  current. A restart, reconcile or ref overflow starts a new pass at the cursor that wraps
+  round to it, visiting every id once more. Proxy attribution still runs whole each turn.
 - **PR ingest + review verdicts** (`internal/tmx/archive/pullrequests.go`, `analytics_prs.go`,
   `review.go`; routes in `internal/api/server_management_tmx_review.go`): PRs stored raw and
   versioned in `tmx_archive.pull_request*`, extracted to analytics `prs` / `pr_*`.

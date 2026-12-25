@@ -49,6 +49,11 @@ var defaultWorkerLimits = workerLimits{
 // window per turn left an update backlog ahead of new requests for hours).
 const defaultRawWindows = 20
 
+// linkFullBatch caps the request ids one full request_sessions refresh writes per turn (FLT-1241:
+// one statement over prod's 6.56M rows held the worker 30+ minutes). It is maxLinkDirty, the most
+// changed refs one incremental refresh already takes in a turn, so a batch costs no more than that.
+const linkFullBatch = maxLinkDirty
+
 type journalRef struct{ kind, ref string }
 
 type workerState struct {
