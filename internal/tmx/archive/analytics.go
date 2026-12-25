@@ -465,8 +465,15 @@ func (an *analytics) buildDeferredIndexes() {
 	log.Infof("tmx analytics: trigram index built in %s", time.Since(start).Round(time.Second))
 }
 
-// bulkJournalRows is the most rows a bulk statement (tmx.analytics_bulk = 'on') journals one entry
-// each; a larger one journals a full reconcile instead.
+// bulkJournalRows is the most rows one trigger event (INSERT, UPDATE or DELETE) of a bulk
+// statement (tmx.analytics_bulk = 'on') journals one entry each; a larger event journals a full
+// reconcile instead. The limit is per event, not per statement: an INSERT … ON CONFLICT DO UPDATE
+// fires the INSERT and UPDATE statement triggers separately, each with its own transition table,
+// so a bulk upsert can journal up to twice the limit in rows (3,000 + 3,000 gives 6,000 entries)
+// or two reconciles (5,001 + 5,001). Both stay correct: every changed row is covered, and a step
+// collapses reconciles into one. A bulk upsert writer that wants at most one reconcile keeps each
+// statement's rows under the limit. Counting across both events would need per-statement state
+// the two firings share, which PL/pgSQL has no safe key for.
 const bulkJournalRows = 5000
 
 // installRequestTriggers journals every inserted, updated or deleted tmx.requests row (statement

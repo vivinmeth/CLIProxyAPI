@@ -242,6 +242,39 @@ func TestBulkTriggerDeleteTruncateUpsert(t *testing.T) {
 		}
 	})
 
+	// The limit is per trigger event: a bulk upsert's inserted and updated rows are counted
+	// apart, each against the limit (the contract in bulkJournalRows' comment).
+	t.Run("upsert_limit_per_event", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                       string
+			updated, inserted          int
+			wantEntries, wantReconcile int
+		}{
+			{"3000+3000", 3000, 3000, 6000, 0},
+			{"5001+3000", bulkJournalRows + 1, 3000, 3000, 1},
+			{"5001+5001", bulkJournalRows + 1, bulkJournalRows + 1, 0, 2},
+		} {
+			if _, err := db.Exec(`DELETE FROM tmx.requests WHERE model = 'upsert-mixed'`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO tmx.requests (ts, outcome, model, import_ref)
+				SELECT now(), 'success', 'upsert-mixed', 'mix#' || g FROM generate_series(1, $1::int) g`, tc.updated); err != nil {
+				t.Fatal(err)
+			}
+			clearJournal(t, a)
+			ids := bulk(t, db, false, `INSERT INTO tmx.requests AS t (ts, outcome, model, import_ref)
+				SELECT now(), 'success', 'upsert-mixed', 'mix#' || g FROM generate_series(1, $1::int) g
+				ON CONFLICT (import_ref) WHERE import_ref IS NOT NULL DO UPDATE SET error = 'upserted'`, tc.updated+tc.inserted)
+			refs, reconcile := journalCounts(t, a)
+			t.Logf("bulk upsert %s (%d updated, %d inserted): %d request entries, %d reconciles",
+				tc.name, tc.updated, tc.inserted, len(refs), reconcile)
+			if len(ids) != tc.updated+tc.inserted || len(refs) != tc.wantEntries || reconcile != tc.wantReconcile {
+				t.Fatalf("bulk upsert %s: changed %d, %d request entries, %d reconciles; want %d and %d",
+					tc.name, len(ids), len(refs), reconcile, tc.wantEntries, tc.wantReconcile)
+			}
+		}
+	})
+
 	t.Run("truncate", func(t *testing.T) {
 		for _, bulkOn := range []bool{false, true} {
 			seedRequests(t, a, db, "truncate", 2)
