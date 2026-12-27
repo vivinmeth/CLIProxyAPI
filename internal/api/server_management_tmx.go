@@ -447,7 +447,14 @@ func registerTMXArchiveRoutes(v8 *gin.RouterGroup) {
 
 func tmxAnalyticsError(c *gin.Context, err error) {
 	if errors.Is(err, archive.ErrAnalyticsOff) {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"enabled": false, "error": err.Error()})
+		body := gin.H{"enabled": false, "error": err.Error()}
+		// Configured but not open yet: the retry state (attempts, last open error, failing step).
+		if a := archive.Default(); a != nil {
+			if st := a.AnalyticsOpenState(); st != nil {
+				body["open"] = st
+			}
+		}
+		c.JSON(http.StatusServiceUnavailable, body)
 		return
 	}
 	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -465,8 +472,23 @@ func tmxAnalyticsStatus(c *gin.Context, a *archive.Archive) {
 
 // tmxAnalyticsBackfill: POST /tmx/analytics/backfill — queue every archived session (imported and
 // proxied), recopy exchanges and tmx.requests. Idempotent; progress on /tmx/analytics/status.
+// since=<RFC3339> replays only what the archive changed at or after that time, without the full
+// request reconcile, the trigram index drop or the failed-entry replay.
 func tmxAnalyticsBackfill(c *gin.Context, a *archive.Archive) {
-	res, err := a.AnalyticsBackfill(c.Request.Context())
+	var since time.Time
+	raw := strings.TrimSpace(c.Query("since"))
+	if raw == "" {
+		raw = strings.TrimSpace(c.PostForm("since"))
+	}
+	if raw != "" {
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "since must be an RFC3339 time"})
+			return
+		}
+		since = t
+	}
+	res, err := a.AnalyticsBackfillSince(c.Request.Context(), since)
 	if err != nil {
 		tmxAnalyticsError(c, err)
 		return

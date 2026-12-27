@@ -45,7 +45,11 @@ type Archive struct {
 	cost    costTracker
 	storage storageCache
 
-	analytics *analytics // derived query layer; nil when TMX_ANALYTICS_DSN is unset
+	// an is the derived query layer: nil when TMX_ANALYTICS_DSN is unset or while it is still
+	// opening (opener retries; journalOn keeps journal entries queueing meanwhile).
+	an        atomic.Pointer[analytics]
+	opener    atomic.Pointer[analyticsOpener]
+	journalOn atomic.Bool
 
 	queue         chan *capture.Exchange
 	queueBytes    atomic.Int64
@@ -598,7 +602,7 @@ func (a *Archive) storeExchangeWith(ctx context.Context, ex *capture.Exchange,
 		client_session_id)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
 		ON CONFLICT (trace_id) DO NOTHING`
-	if a.analytics != nil {
+	if a.journaling() {
 		// One statement, so the journal entry exists exactly when the exchange row does.
 		insert = `WITH ins AS (` + insert + ` RETURNING trace_id) INSERT INTO ` + journalTable +
 			` (kind, ref) SELECT 'exchange', trace_id FROM ins`
@@ -608,8 +612,8 @@ func (a *Archive) storeExchangeWith(ctx context.Context, ex *capture.Exchange,
 		ex.Streaming, firstChunk, duration, row.reqHeaders, row.reqBody, row.respHeaders, row.respBody,
 		row.chunks, row.upReq, row.upResp, row.ws, row.upWS, string(errorsJSON),
 		ex.BodySize("request", ex.RequestBody), ex.BodySize("response", ex.ResponseBody), clientSession)
-	if err == nil && a.analytics != nil {
-		a.analytics.poke()
+	if err == nil {
+		a.pokeAnalytics()
 	}
 	if err == nil {
 		// Requests the proxy refused before trying any account never reach the usage plugin;
@@ -690,7 +694,7 @@ func (a *Archive) Stats() map[string]any {
 		"blob_key_mismatches":  a.blobs.mismatched.Load(),
 		"spool_backlog":        a.blobs.SpoolBacklog(),
 		"r2_configured":        a.blobs.r2 != nil,
-		"analytics":            a.analytics != nil,
+		"analytics":            a.analyticsDB() != nil,
 	}
 }
 
@@ -709,9 +713,7 @@ func (a *Archive) Close() {
 		a.queueMu.Lock() // wait out enqueues still spooling
 		a.queueMu.Unlock()
 		a.spool.Close() // what is still spooled is stored by the next start
-		if a.analytics != nil {
-			a.analytics.close()
-		}
+		a.closeAnalytics()
 		a.blobs.close()
 		_ = a.db.Close()
 	})

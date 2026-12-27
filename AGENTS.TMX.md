@@ -93,6 +93,21 @@ working:
   restarted from the top). Past its budget it defers as before. Its exceptional gap is
   interval + its budget, plus raw turn overhead. Whole-table link/attribution refresh
   remains unchanged.
+  Opening (FLT-1216 F0, `analytics_open.go`): a failed open is retried in the background
+  (5 s doubling to 5 min, ±20% jitter) until it succeeds or the archive closes; the 503 from
+  `/tmx/analytics/*` keeps `enabled`/`error` and adds `open` (attempts, last open error,
+  failing step, next attempt). While `TMX_ANALYTICS_DSN` is set, every journal call site
+  queues its entry even when analytics is not open yet. Schema setup (`analytics_ddl.go`)
+  checks the catalog before each statement, so an up-to-date database gets no DDL, and runs a
+  needed one in its own transaction with `lock_timeout = 2s` (a lock timeout is a retryable
+  open failure). Views are rewritten as one group only when the fingerprint in `state`
+  (`ddl_views:public`, `ddl_views:review`: statement source, table columns, `pg_get_viewdef`)
+  differs. A new DDL statement needs a pattern in `ddlCheck` (or a `ddlCustomChecks` entry),
+  else it runs every start; `TestF0SecondOpenRunsNoDDL` fails then.
+  `POST /tmx/analytics/backfill?since=<RFC3339>` replays only archive changes at or after
+  `since` (sessions by `updated_at`, exchanges by `ts`/`finished_at`, the rest by
+  `ingested_at`) plus deletes found by absence; it skips the request reconcile, the trigram
+  index drop and the `failed` replay. Without `since` it is the full backfill.
 - **PR ingest + review verdicts** (`internal/tmx/archive/pullrequests.go`, `analytics_prs.go`,
   `review.go`; routes in `internal/api/server_management_tmx_review.go`): PRs stored raw and
   versioned in `tmx_archive.pull_request*`, extracted to analytics `prs` / `pr_*`.

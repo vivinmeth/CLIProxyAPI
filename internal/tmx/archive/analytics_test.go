@@ -35,8 +35,8 @@ func openTestAnalytics(t *testing.T) (*Archive, *analytics) {
 			t.Fatal(err)
 		}
 	}
-	a.analytics = an
-	t.Cleanup(func() { a.analytics = nil; _ = an.db.Close() })
+	a.an.Store(an)
+	t.Cleanup(func() { a.an.Store(nil); _ = an.db.Close() })
 	return a, an
 }
 

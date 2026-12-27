@@ -42,10 +42,8 @@ var promptSchemaSQL = []string{
 }
 
 func (an *analytics) ensurePromptSchema(ctx context.Context) error {
-	for _, stmt := range promptSchemaSQL {
-		if _, err := an.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("analytics schema: %w", err)
-		}
+	if err := execDDLAll(ctx, an.db, promptSchemaSQL); err != nil {
+		return fmt.Errorf("analytics schema: %w", err)
 	}
 	var err error
 	an.attMirror, err = ensureMirror(ctx, an.a.db, an.db, schema, "session_attachments", "session_attachments", "id",

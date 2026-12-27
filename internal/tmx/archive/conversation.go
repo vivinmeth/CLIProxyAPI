@@ -127,8 +127,8 @@ func (a *Archive) ConversationPage(ctx context.Context, sessionID, harness, trac
 	}
 	// Served from the analytics DB when the session is extracted there; a specific exchange
 	// (trace_id) and sessions not extracted yet are rebuilt from the archive.
-	if a.analytics != nil && traceID == "" {
-		conv, ok, err := a.analytics.conversation(ctx, sessionID, harness, kind, page)
+	if an := a.analyticsDB(); an != nil && traceID == "" {
+		conv, ok, err := an.conversation(ctx, sessionID, harness, kind, page)
 		if err != nil {
 			// The archive is the source of truth; an analytics outage must not break reading.
 			log.WithError(err).Warn("tmx analytics: conversation read failed, using the archive")

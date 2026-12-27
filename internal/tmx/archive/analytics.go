@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -105,31 +104,13 @@ type analytics struct {
 	review reviewState // the writable review schema (review.go)
 }
 
-// startAnalytics connects to TMX_ANALYTICS_DSN when set. Failures disable analytics, never the
-// archive.
-func (a *Archive) startAnalytics(ctx context.Context) {
-	dsn := strings.TrimSpace(os.Getenv("TMX_ANALYTICS_DSN"))
-	if dsn == "" {
-		// Nothing reads the journal: stop the usage-row triggers filling it.
-		if rl := requestlog.Default(); rl != nil {
-			dropRequestTriggers(ctx, rl.DB(), rl.Schema()+".requests")
-		}
-		return
-	}
-	an, err := openAnalytics(ctx, a, dsn)
-	if err != nil {
-		log.WithError(err).Error("tmx analytics: disabled")
-		return
-	}
-	a.analytics = an
-	go an.run()
-	log.Info("tmx analytics: on")
-}
-
+// openAnalytics connects and brings the schema up to date (startAnalytics retries it). The ping
+// has 15 s; every schema statement runs only when the catalog shows it is needed, each with its
+// own short context and lock timeout (analytics_ddl.go), so a held lock fails the attempt fast.
 func openAnalytics(ctx context.Context, a *Archive, dsn string) (*analytics, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, err
+		return nil, stepErr("connect", err)
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
@@ -137,14 +118,14 @@ func openAnalytics(ctx context.Context, a *Archive, dsn string) (*analytics, err
 	defer cancel()
 	if err = db.PingContext(pingCtx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping: %w", err)
+		return nil, stepErr("ping", err)
 	}
 	an := &analytics{a: a, db: db, wake: make(chan struct{}, 1), stop: make(chan struct{}),
 		done: make(chan struct{})}
 	an.ctx, an.cancel = context.WithCancel(context.Background())
 	an.phase("idle")
 	an.worker.finalizeCode.Store("not_run")
-	if err = an.ensureSchema(pingCtx); err != nil {
+	if err = an.ensureSchema(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -230,73 +211,79 @@ func (an *analytics) ensureSchema(ctx context.Context) error {
 			failed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 		)`,
 	}
-	for _, stmt := range stmts {
-		if _, err := an.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("analytics schema: %w", err)
-		}
+	if err := execDDLAll(ctx, an.db, stmts); err != nil {
+		return stepErr("schema", err)
 	}
 	// The trigram index is dropped while a backfill runs (maintaining it per insert is most of
 	// the cost) and rebuilt once the journal is drained; see buildDeferredIndexes.
-	if pending, err := an.getState(ctx, "trgm_index"); err != nil {
-		return err
+	sctx, scancel := context.WithTimeout(ctx, ddlCheckTimeout)
+	defer scancel()
+	if pending, err := an.getState(sctx, "trgm_index"); err != nil {
+		return stepErr("schema", err)
 	} else if pending != "pending" {
 		// Building a missing index over a filled items table takes minutes: leave that to the
-		// worker (buildDeferredIndexes) rather than holding up startup.
+		// worker (buildDeferredIndexes) rather than holding up startup. items is read only when
+		// an index is missing, under the lock timeout.
 		var missing, filled bool
-		if err = an.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM unnest($1::text[]) n WHERE to_regclass(n) IS NULL),
-			EXISTS (SELECT 1 FROM items)`, pgArray(deferredIndexes)).Scan(&missing, &filled); err != nil {
-			return fmt.Errorf("analytics schema: %w", err)
+		cctx, cancel := context.WithTimeout(ctx, ddlCheckTimeout)
+		err = an.db.QueryRowContext(cctx, `SELECT EXISTS (SELECT 1 FROM unnest($1::text[]) n WHERE to_regclass(n) IS NULL)`,
+			pgArray(deferredIndexes)).Scan(&missing)
+		cancel()
+		if err == nil && missing {
+			err = withLockTimeout(ctx, an.db, ddlCheckTimeout, func(tctx context.Context, tx *sql.Tx) error {
+				return tx.QueryRowContext(tctx, `SELECT EXISTS (SELECT 1 FROM items)`).Scan(&filled)
+			})
+		}
+		if err != nil {
+			return stepErr("schema", err)
 		}
 		if missing && filled {
-			if err = an.setState(ctx, "trgm_index", "pending"); err != nil {
-				return err
+			if err = an.setState(sctx, "trgm_index", "pending"); err != nil {
+				return stepErr("schema", err)
 			}
-		} else {
-			for _, stmt := range trgmIndexSQL {
-				if _, err = an.db.ExecContext(ctx, stmt); err != nil {
-					return fmt.Errorf("analytics schema: %w", err)
-				}
-			}
+		} else if err = execDDLAll(ctx, an.db, trgmIndexSQL); err != nil {
+			return stepErr("schema", err)
 		}
 	}
 	// Old versions read the journal with a cursor (and could skip late commits); the entries they
 	// left behind are simply replayed — extraction is idempotent.
-	if _, err := an.db.ExecContext(ctx, `DELETE FROM state WHERE key IN ('journal_id', 'requests_id', 'requests_recon_id')`); err != nil {
-		return err
+	dctx, dcancel := context.WithTimeout(ctx, ddlCheckTimeout)
+	defer dcancel()
+	if _, err := an.db.ExecContext(dctx, `DELETE FROM state WHERE key IN ('journal_id', 'requests_id', 'requests_recon_id')`); err != nil {
+		return stepErr("schema", err)
 	}
 	var err error
 	if an.exchMirror, err = ensureMirror(ctx, an.a.db, an.db, schema, "exchanges", "exchanges", "trace_id",
 		[]string{"ts", "session_id", "client_session_id"}); err != nil {
-		return err
+		return stepErr("exchanges mirror", err)
 	}
 	if err = an.ensurePromptSchema(ctx); err != nil {
-		return err
+		return stepErr("prompts schema", err)
 	}
 	if rl := requestlog.Default(); rl != nil {
 		if an.reqMirror, err = ensureMirror(ctx, rl.DB(), an.db, rl.Schema(), "requests", "requests", "id",
 			[]string{"ts", "session_id", "trace_id", "import_ref", "source, ts"}); err != nil {
-			return err
+			return stepErr("requests mirror", err)
 		}
-		if err = installRequestTriggers(ctx, rl.DB(), rl.Schema()+".requests"); err != nil {
+		if err = installRequestTriggers(ctx, rl.DB(), rl.Schema()+".requests"); errors.Is(err, errJournalNotBeside) {
 			log.WithError(err).Warn("tmx analytics: tmx.requests is not in the archive database; usage rows are not mirrored")
 			an.reqMirror = nil
+		} else if err != nil {
+			// A lock timeout behind the start's bulk updates, or any other failure: retry the open
+			// rather than run without request mirroring.
+			return stepErr("request triggers", err)
 		}
 	}
 	if err = an.ensureViews(ctx); err != nil {
-		return err
+		return stepErr("views", err)
 	}
 	an.ensureReview(ctx) // after the views: its grants cover the recreated ones
 	return nil
 }
 
 // ensureViews (re)creates the views over requests, in one transaction so readers never see them
-// missing.
+// missing. Nothing runs when the catalog already matches (viewGroup).
 func (an *analytics) ensureViews(ctx context.Context) error {
-	tx, err := an.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	// Dependents first: thread_usage reads session_usage.
 	stmts := append([]string{`DROP VIEW IF EXISTS pr_outcomes, pr_tasks, pr_sessions, pr_threads, pr_commit_links,
 		tasks, commit_tasks, session_tasks, thread_roots, thread_usage, skill_invocations, user_prompts, session_threads, session_tree`},
@@ -313,25 +300,21 @@ func (an *analytics) ensureViews(ctx context.Context) error {
 		stmts = append(stmts, threadUsageSQL...)
 		stmts = append(stmts, tasksSQL...)
 	}
-	for _, stmt := range stmts {
-		if _, err = tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("analytics views: %w", err)
-		}
-	}
-	return tx.Commit()
+	return newViewGroup("ddl_views:public", "", stmts).apply(ctx, an.db)
 }
 
 // journal records an archive change for the analytics worker. ex is the caller's transaction
-// (or the archive DB), so the entry commits together with the change.
+// (or the archive DB), so the entry commits together with the change. It queues while analytics
+// is configured but still opening too, so no change is lost while it is down.
 func (a *Archive) journal(ctx context.Context, ex interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, kind, ref string) error {
-	if a.analytics == nil {
+	if !a.journaling() {
 		return nil
 	}
 	_, err := ex.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref) VALUES ($1, $2)`, kind, ref)
 	if err == nil {
-		a.analytics.poke()
+		a.pokeAnalytics()
 	}
 	return err
 }
@@ -486,11 +469,14 @@ const bulkJournalRows = 5000
 // BIGSERIAL key outside every UPDATE and upsert column list), so new ids are the changed rows.
 func installRequestTriggers(ctx context.Context, db *sql.DB, table string) error {
 	var ok bool
-	if err := db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, journalTable).Scan(&ok); err != nil {
+	cctx, cancel := context.WithTimeout(ctx, ddlCheckTimeout)
+	err := db.QueryRowContext(cctx, `SELECT to_regclass($1) IS NOT NULL`, journalTable).Scan(&ok)
+	cancel()
+	if err != nil {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("%s not found next to %s", journalTable, table)
+		return fmt.Errorf("%w: %s not found next to %s", errJournalNotBeside, journalTable, table)
 	}
 	stmts := []string{
 		`CREATE OR REPLACE FUNCTION ` + schema + `.analytics_journal_requests() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -536,13 +522,14 @@ func installRequestTriggers(ctx context.Context, db *sql.DB, table string) error
 		`CREATE OR REPLACE TRIGGER analytics_journal_trunc AFTER TRUNCATE ON ` + table +
 			` FOR EACH STATEMENT EXECUTE FUNCTION ` + schema + `.analytics_journal_requests()`,
 	}
-	for _, stmt := range stmts {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
-	}
-	return nil
+	// Each runs only when its catalog definition differs, under the lock timeout: CREATE OR
+	// REPLACE TRIGGER waits on every writer of tmx.requests (the start's bulk updates included).
+	return execDDLAll(ctx, db, stmts)
 }
+
+// errJournalNotBeside: tmx.requests is in another database than the journal (usage rows can't be
+// journaled by trigger; analytics runs without the requests mirror).
+var errJournalNotBeside = errors.New("analytics journal is not in the request log's database")
 
 // dropRequestTriggers stops journaling tmx.requests (analytics turned off).
 func dropRequestTriggers(ctx context.Context, db *sql.DB, table string) {
@@ -1123,16 +1110,17 @@ func (an *analytics) proxyMessages(ctx context.Context, e proxyExchange) ([]msgR
 
 // BackfillResult reports what a backfill queued.
 type BackfillResult struct {
-	Sessions    int64 `json:"sessions"`
-	Proxy       int64 `json:"proxy_sessions"`
-	Threads     int64 `json:"threads"`
-	Commits     int64 `json:"commits"`
-	Prompts     int64 `json:"prompts"`
-	Attachments int64 `json:"attachments"`
-	PRs         int64 `json:"pull_requests"`
-	Exchanges   int64 `json:"exchanges"`
-	RequestRows int   `json:"request_rows"` // tmx.requests rows copied (copies of deleted rows are removed)
-	Replayed    int   `json:"replayed"`     // failed entries + sessions deleted from the archive
+	Sessions    int64  `json:"sessions"`
+	Proxy       int64  `json:"proxy_sessions"`
+	Threads     int64  `json:"threads"`
+	Commits     int64  `json:"commits"`
+	Prompts     int64  `json:"prompts"`
+	Attachments int64  `json:"attachments"`
+	PRs         int64  `json:"pull_requests"`
+	Exchanges   int64  `json:"exchanges"`
+	RequestRows int    `json:"request_rows"`    // tmx.requests rows copied (copies of deleted rows are removed)
+	Replayed    int    `json:"replayed"`        // failed entries + sessions deleted from the archive
+	Since       string `json:"since,omitempty"` // targeted replay (AnalyticsBackfillSince)
 }
 
 // importedGhosts lists imported sessions in analytics that the archive no longer has.
@@ -1177,9 +1165,9 @@ var ErrAnalyticsOff = errors.New("analytics is off (TMX_ANALYTICS_DSN)")
 // AnalyticsBackfill queues every archived session (imported and proxied) for extraction, copies
 // every captured exchange and restarts the tmx.requests copy from the beginning. Idempotent.
 func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error) {
-	an := a.analytics
+	an := a.analyticsDB()
 	if an == nil {
-		return nil, ErrAnalyticsOff
+		return nil, a.analyticsUnavailable()
 	}
 	an.backfilling.Store(true)
 	defer an.backfilling.Store(false)
@@ -1297,11 +1285,80 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 	return res, nil
 }
 
+// AnalyticsBackfillSince is a targeted replay (POST /tmx/analytics/backfill?since=): it queues
+// only what the archive changed at or after since — sessions by updated_at, proxied sessions and
+// exchanges by ts or finished_at, and threads, commits, prompts, attachments and pull requests by
+// ingested_at (their archive write time) — plus imported sessions, threads and commits the archive
+// no longer has (deletes are found by absence, not by time). Unlike the full backfill it leaves
+// the trigram indexes, the failed entries and the tmx.requests copy alone: usage rows are journaled
+// by trigger even while analytics is down. A zero since runs the full backfill.
+func (a *Archive) AnalyticsBackfillSince(ctx context.Context, since time.Time) (*BackfillResult, error) {
+	if since.IsZero() {
+		return a.AnalyticsBackfill(ctx)
+	}
+	an := a.analyticsDB()
+	if an == nil {
+		return nil, a.analyticsUnavailable()
+	}
+	since = since.UTC()
+	res := &BackfillResult{Since: since.Format(time.RFC3339Nano)}
+	var replay [][2]string
+	for kind, list := range map[string]func(context.Context) ([]string, error){
+		"session": an.importedGhosts, "thread": an.threadGhosts, "commit": an.commitGhosts} {
+		ghosts, err := list(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range ghosts {
+			replay = append(replay, [2]string{kind, g})
+		}
+	}
+	sort.Slice(replay, func(i, j int) bool {
+		return replay[i][0] < replay[j][0] || (replay[i][0] == replay[j][0] && replay[i][1] < replay[j][1])
+	})
+	if err := an.replayJournal(ctx, replay); err != nil {
+		return nil, err
+	}
+	res.Replayed = len(replay)
+	n, err := an.exchMirror.copy(ctx, `ts >= $1 OR finished_at >= $1`, since)
+	if err != nil {
+		return nil, fmt.Errorf("exchanges: %w", err)
+	}
+	res.Exchanges = int64(n)
+	queue := []struct {
+		dst *int64
+		sql string
+	}{
+		{&res.Sessions, `SELECT 'session', id FROM ` + schema + `.sessions WHERE updated_at >= $1 ORDER BY started_at NULLS LAST, id`},
+		{&res.Proxy, `SELECT DISTINCT 'proxy', CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END
+			FROM ` + schema + `.exchanges WHERE method = 'POST' AND (client_session_id <> '' OR session_id <> '')
+				AND (ts >= $1 OR finished_at >= $1)`},
+		{&res.Threads, `SELECT 'thread', id FROM ` + schema + `.threads WHERE ingested_at >= $1`},
+		{&res.Commits, `SELECT 'commit', id FROM ` + schema + `.commits WHERE ingested_at >= $1`},
+		{&res.Prompts, `SELECT 'prompt', id FROM ` + schema + `.prompt_history WHERE ingested_at >= $1`},
+		{&res.PRs, `SELECT 'pull_request', id FROM ` + schema + `.pull_requests WHERE ingested_at >= $1`},
+	}
+	for _, q := range queue {
+		tag, errQ := a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref) `+q.sql, since)
+		if errQ != nil {
+			return nil, errQ
+		}
+		*q.dst, _ = tag.RowsAffected()
+	}
+	n, err = an.attMirror.copy(ctx, `ingested_at >= $1`, since)
+	if err != nil {
+		return nil, fmt.Errorf("attachments: %w", err)
+	}
+	res.Attachments = int64(n)
+	an.poke()
+	return res, nil
+}
+
 // AnalyticsStatus reports progress and counts.
 func (a *Archive) AnalyticsStatus(ctx context.Context) (map[string]any, error) {
-	an := a.analytics
+	an := a.analyticsDB()
 	if an == nil {
-		return nil, ErrAnalyticsOff
+		return nil, a.analyticsUnavailable()
 	}
 	var backlog, retrying int64
 	_ = a.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE attempts > 0) FROM `+journalTable).Scan(&backlog, &retrying)
@@ -1375,7 +1432,9 @@ type mirror struct {
 }
 
 func ensureMirror(ctx context.Context, src, dst *sql.DB, srcSchema, srcName, dstTable, key string, indexes []string) (*mirror, error) {
-	rows, err := src.QueryContext(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+	cctx, cancel := context.WithTimeout(ctx, ddlCheckTimeout)
+	defer cancel()
+	rows, err := src.QueryContext(cctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod)
 		FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`,
 		srcSchema, srcName)
@@ -1406,22 +1465,19 @@ func ensureMirror(ctx context.Context, src, dst *sql.DB, srcSchema, srcName, dst
 	if keyType == "" {
 		return nil, fmt.Errorf("mirror %s: no column %s", m.srcTable, key)
 	}
-	if _, err = dst.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+dstTable+` (`+quoteIdent(key)+` `+keyType+` PRIMARY KEY)`); err != nil {
-		return nil, err
-	}
+	stmts := []string{`CREATE TABLE IF NOT EXISTS ` + dstTable + ` (` + quoteIdent(key) + ` ` + keyType + ` PRIMARY KEY)`}
 	for _, c := range cols {
 		if c.name == key {
 			continue
 		}
-		if _, err = dst.ExecContext(ctx, `ALTER TABLE `+dstTable+` ADD COLUMN IF NOT EXISTS `+quoteIdent(c.name)+` `+c.typ); err != nil {
-			return nil, err
-		}
+		stmts = append(stmts, `ALTER TABLE `+dstTable+` ADD COLUMN IF NOT EXISTS `+quoteIdent(c.name)+` `+c.typ)
 	}
 	for _, ix := range indexes {
 		name := dstTable + "_" + strings.NewReplacer(", ", "_", " ", "_").Replace(ix) + "_idx"
-		if _, err = dst.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+name+` ON `+dstTable+` (`+ix+`)`); err != nil {
-			return nil, err
-		}
+		stmts = append(stmts, `CREATE INDEX IF NOT EXISTS `+name+` ON `+dstTable+` (`+ix+`)`)
+	}
+	if err = execDDLAll(ctx, dst, stmts); err != nil {
+		return nil, err
 	}
 	return m, nil
 }

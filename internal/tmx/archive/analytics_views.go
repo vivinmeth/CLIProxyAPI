@@ -13,17 +13,20 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-var analyticsViewsSQL = []string{
-	`DROP VIEW IF EXISTS session_usage, request_costs CASCADE`, // dependents are recreated after
-	// request_sessions was a plain view, then a materialized view, before it became a table.
-	`DO $$ BEGIN
+// requestSessionsLegacySQL drops request_sessions while it is still a view: it was a plain view,
+// then a materialized view, before it became a table (its catalog check: ddlCustomChecks).
+const requestSessionsLegacySQL = `DO $$ BEGIN
 		IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'request_sessions' AND relkind = 'v') THEN
 			DROP VIEW request_sessions CASCADE;
 		END IF;
 		IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'request_sessions' AND relkind = 'm') THEN
 			DROP MATERIALIZED VIEW request_sessions CASCADE;
 		END IF;
-	END $$`,
+	END $$`
+
+var analyticsViewsSQL = []string{
+	`DROP VIEW IF EXISTS session_usage, request_costs CASCADE`, // dependents are recreated after
+	requestSessionsLegacySQL,
 	`DROP VIEW IF EXISTS request_links`,
 	`DROP TABLE IF EXISTS model_prices`, // v2's own price table; costs are now stored per row
 	// Which extracted session (and message) a usage row belongs to. Imported rows: import_ref

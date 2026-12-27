@@ -271,7 +271,7 @@ func TestReviewAPI(t *testing.T) {
 	}
 	// Same normalized text, same hash: duplicates across models are findable.
 	var n int
-	if err = a.analytics.db.QueryRow(`SELECT count(DISTINCT text_hash) FROM review.findings WHERE id IN ($1, $2)`, a1, b1).Scan(&n); err != nil || n != 1 {
+	if err = a.analyticsDB().db.QueryRow(`SELECT count(DISTINCT text_hash) FROM review.findings WHERE id IN ($1, $2)`, a1, b1).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("hashes %d %v", n, err)
 	}
 	if _, err = a.RecordVerdicts(ctx, make([]VerdictIngest, maxReviewItem+1)); !errors.Is(err, ErrBatchTooLarge) {

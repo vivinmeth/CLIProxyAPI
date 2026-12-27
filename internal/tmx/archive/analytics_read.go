@@ -125,9 +125,9 @@ var searchWindows = []time.Duration{7 * 24 * time.Hour, 30 * 24 * time.Hour, 90 
 
 // AnalyticsSearch finds items by substring (case-insensitive, trigram-indexed) and filters.
 func (a *Archive) AnalyticsSearch(ctx context.Context, q SearchQuery) ([]SearchHit, error) {
-	an := a.analytics
+	an := a.analyticsDB()
 	if an == nil {
-		return nil, ErrAnalyticsOff
+		return nil, a.analyticsUnavailable()
 	}
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 100

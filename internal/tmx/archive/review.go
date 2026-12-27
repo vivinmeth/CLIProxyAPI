@@ -209,12 +209,14 @@ func (an *analytics) ensureReview(ctx context.Context) {
 	st := &an.review
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	for _, stmt := range reviewSchemaSQL {
-		if _, err := an.db.ExecContext(ctx, stmt); err != nil {
-			st.Error = fmt.Sprintf("review schema: %v", err)
-			log.WithError(err).Error("tmx analytics: review schema")
-			return
-		}
+	ctx, cancel := context.WithTimeout(ctx, ddlGroupTimeout)
+	defer cancel()
+	// Catalog-checked and under the lock timeout, like the rest of the schema (analytics_ddl.go):
+	// the views are rewritten only when they differ.
+	if err := newViewGroup("ddl_views:review", reviewSchema, reviewSchemaSQL).apply(ctx, an.db); err != nil {
+		st.Error = fmt.Sprintf("review schema: %v", err)
+		log.WithError(err).Error("tmx analytics: review schema")
+		return
 	}
 	st.SchemaReady = true
 	var database string
@@ -280,7 +282,7 @@ func (an *analytics) roleExists(ctx context.Context, role string) bool {
 func (an *analytics) execAll(ctx context.Context, st *reviewState, stmts []string) bool {
 	ok := true
 	for _, stmt := range stmts {
-		if _, err := an.db.ExecContext(ctx, stmt); err != nil {
+		if _, err := execDDL(ctx, an.db, stmt); err != nil {
 			ok = false
 			st.Error = fmt.Sprintf("%s: %v", stmt, err)
 			log.WithError(err).Warnf("tmx analytics: %s", stmt)
@@ -383,16 +385,17 @@ var ErrBatchTooLarge = fmt.Errorf("at most %d items per batch", maxReviewItem)
 const reviewRecorder = "api"
 
 func (a *Archive) reviewDB() (*sql.DB, error) {
-	if a.analytics == nil {
-		return nil, ErrAnalyticsOff
+	an := a.analyticsDB()
+	if an == nil {
+		return nil, a.analyticsUnavailable()
 	}
-	a.analytics.review.mu.Lock()
-	ready := a.analytics.review.SchemaReady
-	a.analytics.review.mu.Unlock()
+	an.review.mu.Lock()
+	ready := an.review.SchemaReady
+	an.review.mu.Unlock()
 	if !ready {
 		return nil, fmt.Errorf("review schema is not ready (see /tmx/review/status)")
 	}
-	return a.analytics.db, nil
+	return an.db, nil
 }
 
 func validJSONOpt(r json.RawMessage) bool { return len(r) == 0 || json.Valid(r) }
@@ -652,9 +655,9 @@ func (a *Archive) ReviewFindings(ctx context.Context, q FindingQuery) ([]json.Ra
 
 // ReviewStatus reports the review store's setup and row counts.
 func (a *Archive) ReviewStatus(ctx context.Context) (map[string]any, error) {
-	an := a.analytics
+	an := a.analyticsDB()
 	if an == nil {
-		return nil, ErrAnalyticsOff
+		return nil, a.analyticsUnavailable()
 	}
 	st := &an.review
 	st.mu.Lock()

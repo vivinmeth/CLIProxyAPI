@@ -137,7 +137,7 @@ func (a *Archive) ingestAttachment(ctx context.Context, machine string, i int, a
 			path, external_path, content_type, size, sha256, mtime, metadata)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (id) DO NOTHING RETURNING id`
-	if a.analytics != nil {
+	if a.journaling() {
 		insert = `WITH ins AS (` + insert + `), j AS (INSERT INTO ` + journalTable +
 			` (kind, ref) SELECT 'attachment', id FROM ins) SELECT id FROM ins`
 	}
@@ -151,9 +151,7 @@ func (a *Archive) ingestAttachment(ctx context.Context, machine string, i int, a
 	case err != nil:
 		return fail(500, "index: "+err.Error())
 	}
-	if a.analytics != nil {
-		a.analytics.poke()
-	}
+	a.pokeAnalytics()
 	return ItemResult{Index: i, ID: id, Status: "created", Code: 201}
 }
 

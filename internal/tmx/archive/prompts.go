@@ -264,7 +264,7 @@ func (a *Archive) ingestPromptLine(ctx context.Context, in PromptBatch, i int, l
 			session_id, session_key, text_hash, text_bytes, source_file, line_no, parse_warning)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (machine, harness, line_hash) DO NOTHING RETURNING id`
-	if a.analytics != nil {
+	if a.journaling() {
 		// One statement: the journal entry exists exactly when the row does.
 		insert = `WITH ins AS (` + insert + `), j AS (INSERT INTO ` + journalTable +
 			` (kind, ref) SELECT 'prompt', id FROM ins) SELECT id FROM ins`
@@ -282,9 +282,7 @@ func (a *Archive) ingestPromptLine(ctx context.Context, in PromptBatch, i int, l
 		it.ID, it.LineHash = id, hash
 	default:
 		it.Status, it.Code = "created", 201
-		if a.analytics != nil {
-			a.analytics.poke()
-		}
+		a.pokeAnalytics()
 	}
 	return it
 }
