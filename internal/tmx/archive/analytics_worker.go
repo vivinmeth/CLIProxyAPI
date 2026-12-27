@@ -83,14 +83,39 @@ func (an *analytics) unitBudget(u *journalUnit) time.Duration {
 // Backfill explicitly rearms replayed refs. Queue and reset under the worker lock so a new
 // row cannot be selected while its previous deadline cap still applies. Failed inserts keep
 // their cap; ordinary ingest/capture journal writes never rearm a failed ref.
+//
+// Nothing to queue takes no lock. The lock wait gives up when ctx ends, so a canceled request
+// never waits out a worker pass; once held, each ref is queued and its cap reset under it.
 func (an *analytics) replayJournal(ctx context.Context, refs [][2]string) error {
-	an.mu.Lock()
+	if len(refs) == 0 {
+		return nil
+	}
+	if err := an.lockWorker(ctx); err != nil {
+		return err
+	}
 	defer an.mu.Unlock()
 	for _, ref := range refs {
 		if _, err := an.a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref) VALUES ($1, $2)`, ref[0], ref[1]); err != nil {
 			return err
 		}
 		delete(an.worker.deadlineDeferrals, journalRef{ref[0], ref[1]})
+	}
+	return nil
+}
+
+// lockWorker takes the worker lock, or returns ctx's error once ctx ends first. sync.Mutex has
+// no context-aware Lock, so it polls TryLock with a short, growing pause.
+func (an *analytics) lockWorker(ctx context.Context) error {
+	pause := time.Millisecond
+	for !an.mu.TryLock() {
+		timer := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		pause = min(pause*2, 50*time.Millisecond)
 	}
 	return nil
 }

@@ -180,6 +180,9 @@ func Open(ctx context.Context, dsn string, r2 *minio.Client, bucket, env, spool 
 		return nil, err
 	}
 	a := &Archive{db: db, blobs: blobs, env: env, queue: make(chan *capture.Exchange, queueLengthLimit)}
+	// Before the spool replays and the capture workers store anything: with analytics configured,
+	// every exchange stored from here on queues its journal entry, even ahead of the first open.
+	a.journalOn.Store(analyticsDSN() != "")
 	a.openSpool(spool)
 	for i := 0; i < captureWorkerCount; i++ {
 		a.wg.Add(1)

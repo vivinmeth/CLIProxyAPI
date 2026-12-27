@@ -213,7 +213,7 @@ func (an *analytics) ensureReview(ctx context.Context) {
 	defer cancel()
 	// Catalog-checked and under the lock timeout, like the rest of the schema (analytics_ddl.go):
 	// the views are rewritten only when they differ.
-	if err := newViewGroup("ddl_views:review", reviewSchema, reviewSchemaSQL).apply(ctx, an.db); err != nil {
+	if err := newViewGroup("ddl_views:review", reviewSchemaSQL).apply(ctx, an.db); err != nil {
 		st.Error = fmt.Sprintf("review schema: %v", err)
 		log.WithError(err).Error("tmx analytics: review schema")
 		return
@@ -238,10 +238,15 @@ func (an *analytics) ensureReview(ctx context.Context) {
 		if !st.RoleExists {
 			verb = "CREATE"
 		}
-		// The password is quoted by the server (format %L); never logged here.
+		// The password is quoted by the server (format %L); never logged here. The one schema
+		// statement that runs on every open with no catalog check (pg_authid, where a password
+		// lives, is superuser-only), so it runs under the same short lock timeout as the rest.
 		err := an.db.QueryRowContext(ctx, `SELECT format('`+verb+` ROLE `+reviewRWRole+` LOGIN PASSWORD %L', $1::text)`, pw).Scan(&stmt)
 		if err == nil {
-			_, err = an.db.ExecContext(ctx, stmt)
+			err = withLockTimeout(ctx, an.db, ddlStmtTimeout, func(tctx context.Context, tx *sql.Tx) error {
+				_, errX := tx.ExecContext(tctx, stmt)
+				return errX
+			})
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "42710" { // created concurrently by another instance
 				err = nil

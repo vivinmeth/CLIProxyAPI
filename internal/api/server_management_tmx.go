@@ -472,21 +472,14 @@ func tmxAnalyticsStatus(c *gin.Context, a *archive.Archive) {
 
 // tmxAnalyticsBackfill: POST /tmx/analytics/backfill — queue every archived session (imported and
 // proxied), recopy exchanges and tmx.requests. Idempotent; progress on /tmx/analytics/status.
-// since=<RFC3339> replays only what the archive changed at or after that time, without the full
-// request reconcile, the trigram index drop or the failed-entry replay.
+// since=<RFC3339> replays only what the archive changed at or after that time, plus every exchange
+// analytics lacks, without the full request reconcile, the trigram index drop or the failed-entry
+// replay. A since that is given empty, zero or unparsable is a 400, never the full backfill.
 func tmxAnalyticsBackfill(c *gin.Context, a *archive.Archive) {
-	var since time.Time
-	raw := strings.TrimSpace(c.Query("since"))
-	if raw == "" {
-		raw = strings.TrimSpace(c.PostForm("since"))
-	}
-	if raw != "" {
-		t, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "since must be an RFC3339 time"})
-			return
-		}
-		since = t
+	since, ok := tmxBackfillSince(c)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "since must be a non-zero RFC3339 time"})
+		return
 	}
 	res, err := a.AnalyticsBackfillSince(c.Request.Context(), since)
 	if err != nil {
@@ -494,6 +487,24 @@ func tmxAnalyticsBackfill(c *gin.Context, a *archive.Archive) {
 		return
 	}
 	c.JSON(http.StatusAccepted, res)
+}
+
+// tmxBackfillSince reads since from the query, else the form. No since at all is the zero time
+// (the full backfill); a since that is given must parse as RFC3339 and be non-zero, so an empty
+// or zero value (a caller's unset variable) never turns a targeted replay into the full one.
+func tmxBackfillSince(c *gin.Context) (time.Time, bool) {
+	raw, given := c.GetQuery("since")
+	if !given {
+		raw, given = c.GetPostForm("since")
+	}
+	if !given {
+		return time.Time{}, true
+	}
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
+	if err != nil || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 // tmxAnalyticsSearch: GET /tmx/analytics/search?q=&role=&kind=&name=&harness=&machine=

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/regexp"
-	"github.com/jackc/pgx/v5/pgconn"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -43,7 +42,8 @@ type ddlQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// ddlStepError names the open step and statement that failed (status and logs show it).
+// ddlStepError names the open step that failed; status and logs show only the step, class and
+// SQLSTATE (safeOpenError), never the wrapped error's text.
 type ddlStepError struct {
 	step string
 	err  error
@@ -70,12 +70,6 @@ func openStep(err error) string {
 		return se.step
 	}
 	return ""
-}
-
-// isLockTimeout reports a Postgres lock_timeout cancellation (SQLSTATE 55P03).
-func isLockTimeout(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
 // ddlLabel is a short, single-line name for a statement (logs, errors).
@@ -353,20 +347,19 @@ func execDDLAll(ctx context.Context, db *sql.DB, stmts []string) error {
 // A view group is a list of statements that drops and (re)creates views, with the tables they
 // read, in one transaction (readers never see the views missing). A view's catalog definition is
 // Postgres's own rendering, not the source text, so the group records a fingerprint in state when
-// it writes the views: the source of every statement, the columns of the tables in the views'
-// schema (SELECT * views follow new columns) and pg_get_viewdef of every view it created. The
+// it writes the views: the source of every statement, the columns of every relation its views
+// read (SELECT * views follow new columns) and pg_get_viewdef of every view it created. The
 // views are rewritten when the fingerprint now in the catalog differs, as every start did before.
 
 type viewGroup struct {
 	key     string   // state key
-	schema  string   // schema of the tables the views read ("" = current_schema())
 	stmts   []string // in order
 	created []string // views the group creates, in order
 	isView  []bool   // per statement: a view create, or a drop of names it recreates or must keep absent
 }
 
-func newViewGroup(key, schema string, stmts []string) *viewGroup {
-	g := &viewGroup{key: key, schema: schema, stmts: stmts, isView: make([]bool, len(stmts))}
+func newViewGroup(key string, stmts []string) *viewGroup {
+	g := &viewGroup{key: key, stmts: stmts, isView: make([]bool, len(stmts))}
 	for i, stmt := range stmts {
 		n := strings.Join(strings.Fields(stmt), " ")
 		if m := reDDLView.FindStringSubmatch(n); m != nil {
@@ -388,12 +381,18 @@ func (g *viewGroup) fingerprint(ctx context.Context, q ddlQuerier) (string, erro
 		h.Write([]byte(stmt))
 		h.Write([]byte{0})
 	}
+	// The columns of every relation the group's views read (pg_depend through each view's
+	// rewrite rule), not of every table in the schema: a new column there is what a view's
+	// SELECT * would pick up on a rewrite, while a table no view reads changes nothing.
 	var cols string
-	if err := q.QueryRowContext(cctx, `SELECT COALESCE(string_agg(c.relname || '.' || a.attname || ':' ||
-			format_type(a.atttypid, a.atttypmod) || ':' || a.attnum, ',' ORDER BY c.relname, a.attnum), '')
-		FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
-		WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = CASE WHEN $1 = '' THEN current_schema() ELSE $1 END)
-			AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped`, g.schema).Scan(&cols); err != nil {
+	if err := q.QueryRowContext(cctx, `SELECT COALESCE(string_agg(n.nspname || '.' || c.relname || '.' || a.attname || ':' ||
+			format_type(a.atttypid, a.atttypmod) || ':' || a.attnum, ',' ORDER BY n.nspname, c.relname, a.attnum), '')
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid
+		WHERE c.oid IN (SELECT d.refobjid FROM pg_rewrite r
+				JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+				WHERE r.ev_class IN (SELECT to_regclass(v) FROM unnest($1::text[]) v)
+					AND d.refclassid = 'pg_class'::regclass AND d.refobjid <> r.ev_class)
+			AND a.attnum > 0 AND NOT a.attisdropped`, pgTextArray(g.created)).Scan(&cols); err != nil {
 		return "", fmt.Errorf("view group %s: columns: %w", g.key, err)
 	}
 	h.Write([]byte(cols))

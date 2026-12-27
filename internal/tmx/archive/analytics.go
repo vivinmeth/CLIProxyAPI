@@ -300,7 +300,7 @@ func (an *analytics) ensureViews(ctx context.Context) error {
 		stmts = append(stmts, threadUsageSQL...)
 		stmts = append(stmts, tasksSQL...)
 	}
-	return newViewGroup("ddl_views:public", "", stmts).apply(ctx, an.db)
+	return newViewGroup("ddl_views:public", stmts).apply(ctx, an.db)
 }
 
 // journal records an archive change for the analytics worker. ex is the caller's transaction
@@ -1286,10 +1286,12 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 }
 
 // AnalyticsBackfillSince is a targeted replay (POST /tmx/analytics/backfill?since=): it queues
-// only what the archive changed at or after since — sessions by updated_at, proxied sessions and
-// exchanges by ts or finished_at, and threads, commits, prompts, attachments and pull requests by
-// ingested_at (their archive write time) — plus imported sessions, threads and commits the archive
-// no longer has (deletes are found by absence, not by time). Unlike the full backfill it leaves
+// only what the archive changed at or after since — sessions by updated_at, proxied sessions by
+// exchange ts or finished_at, and threads, commits, prompts, attachments and pull requests by
+// ingested_at (their archive write time) — plus every exchange the mirror lacks, whatever its
+// time, with its proxied session (copyAbsentExchanges: a spooled exchange stored during an outage
+// keeps the time it ran), and imported sessions, threads and commits the archive no longer has
+// (deletes are found by absence, not by time). Unlike the full backfill it leaves
 // the trigram indexes, the failed entries and the tmx.requests copy alone: usage rows are journaled
 // by trigger even while analytics is down. A zero since runs the full backfill.
 func (a *Archive) AnalyticsBackfillSince(ctx context.Context, since time.Time) (*BackfillResult, error) {
@@ -1320,19 +1322,69 @@ func (a *Archive) AnalyticsBackfillSince(ctx context.Context, since time.Time) (
 		return nil, err
 	}
 	res.Replayed = len(replay)
-	n, err := an.exchMirror.copy(ctx, `ts >= $1 OR finished_at >= $1`, since)
+	copied, err := an.copyAbsentExchanges(ctx)
+	res.Exchanges = int64(len(copied))
 	if err != nil {
 		return nil, fmt.Errorf("exchanges: %w", err)
 	}
-	res.Exchanges = int64(n)
+	// Proxied sessions to extract again: those with an exchange at or after since, and those
+	// of every exchange the walk just copied, whatever its time.
+	proxy := map[string]bool{}
+	rows, err := a.db.QueryContext(ctx, `SELECT DISTINCT CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END
+		FROM `+schema+`.exchanges WHERE method = 'POST' AND (client_session_id <> '' OR session_id <> '')
+			AND (ts >= $1 OR finished_at >= $1)`, since)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var k string
+		if err = rows.Scan(&k); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		proxy[k] = true
+	}
+	if err = closeRows(rows); err != nil {
+		return nil, err
+	}
+	for start := 0; start < len(copied); start += exchangeReplayPage {
+		rows, err = a.db.QueryContext(ctx, `SELECT DISTINCT CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END
+			FROM `+schema+`.exchanges WHERE trace_id = ANY($1::text[]) AND method = 'POST'
+				AND (client_session_id <> '' OR session_id <> '')`,
+			pgTextArray(copied[start:min(start+exchangeReplayPage, len(copied))]))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			if err = rows.Scan(&k); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			proxy[k] = true
+		}
+		if err = closeRows(rows); err != nil {
+			return nil, err
+		}
+	}
+	if len(proxy) > 0 {
+		keys := make([]string, 0, len(proxy))
+		for k := range proxy {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		tag, errP := a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref)
+			SELECT 'proxy', k FROM unnest($1::text[]) WITH ORDINALITY AS u(k, n) ORDER BY n`, pgTextArray(keys))
+		if errP != nil {
+			return nil, errP
+		}
+		res.Proxy, _ = tag.RowsAffected()
+	}
 	queue := []struct {
 		dst *int64
 		sql string
 	}{
 		{&res.Sessions, `SELECT 'session', id FROM ` + schema + `.sessions WHERE updated_at >= $1 ORDER BY started_at NULLS LAST, id`},
-		{&res.Proxy, `SELECT DISTINCT 'proxy', CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END
-			FROM ` + schema + `.exchanges WHERE method = 'POST' AND (client_session_id <> '' OR session_id <> '')
-				AND (ts >= $1 OR finished_at >= $1)`},
 		{&res.Threads, `SELECT 'thread', id FROM ` + schema + `.threads WHERE ingested_at >= $1`},
 		{&res.Commits, `SELECT 'commit', id FROM ` + schema + `.commits WHERE ingested_at >= $1`},
 		{&res.Prompts, `SELECT 'prompt', id FROM ` + schema + `.prompt_history WHERE ingested_at >= $1`},
@@ -1345,13 +1397,90 @@ func (a *Archive) AnalyticsBackfillSince(ctx context.Context, since time.Time) (
 		}
 		*q.dst, _ = tag.RowsAffected()
 	}
-	n, err = an.attMirror.copy(ctx, `ingested_at >= $1`, since)
+	n, err := an.attMirror.copy(ctx, `ingested_at >= $1`, since)
 	if err != nil {
 		return nil, fmt.Errorf("attachments: %w", err)
 	}
 	res.Attachments = int64(n)
 	an.poke()
 	return res, nil
+}
+
+// exchangeReplayPage is how many archive exchange keys one step of the since walk reads.
+const exchangeReplayPage = 2000
+
+// copyAbsentExchanges copies every archive exchange the analytics mirror lacks, and returns the
+// trace ids it copied. The archive keys exchanges by trace_id, an opaque text id, so no key or
+// time bounds what an outage left behind: a spooled exchange is stored with the time it ran,
+// hours or days before the write. But exchanges are insert-only (storeExchange inserts ON
+// CONFLICT DO NOTHING; nothing updates them), so a mirror row, once there, equals its archive
+// row, and "absent from the mirror" is exactly the set to copy.
+//
+// The walk reads trace ids in primary-key order a page at a time (trace_id > last, through the
+// primary key's index), asks the mirror which of them it holds, and copies the rest. It can't
+// miss a row: every row present when the walk passes its key is read once and copied unless the
+// mirror has it; a row inserted behind the walk is inserted while analytics runs (this only runs
+// then), so it journals itself and the worker copies it. A row the worker copies meanwhile is
+// either seen as present or copied again by the same idempotent upsert.
+func (an *analytics) copyAbsentExchanges(ctx context.Context) ([]string, error) {
+	var copied []string
+	pageSQL := `SELECT trace_id FROM ` + schema + `.exchanges ORDER BY trace_id LIMIT ` + fmt.Sprint(exchangeReplayPage)
+	var args []any
+	for {
+		rows, err := an.a.db.QueryContext(ctx, pageSQL, args...)
+		if err != nil {
+			return copied, err
+		}
+		var page []string
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return copied, err
+			}
+			page = append(page, id)
+		}
+		if err = closeRows(rows); err != nil {
+			return copied, err
+		}
+		if len(page) == 0 {
+			return copied, nil
+		}
+		// The first page has no lower bound, so even an empty trace id is read.
+		pageSQL = `SELECT trace_id FROM ` + schema + `.exchanges WHERE trace_id > $1 ORDER BY trace_id LIMIT ` + fmt.Sprint(exchangeReplayPage)
+		args = []any{page[len(page)-1]}
+		held := map[string]bool{}
+		rows, err = an.db.QueryContext(ctx, `SELECT trace_id FROM exchanges WHERE trace_id = ANY($1::text[])`, pgTextArray(page))
+		if err != nil {
+			return copied, err
+		}
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return copied, err
+			}
+			held[id] = true
+		}
+		if err = closeRows(rows); err != nil {
+			return copied, err
+		}
+		absent := make([]string, 0, len(page)-len(held))
+		for _, id := range page {
+			if !held[id] {
+				absent = append(absent, id)
+			}
+		}
+		if len(absent) > 0 {
+			if _, err = an.exchMirror.copy(ctx, `trace_id = ANY($1::text[])`, pgTextArray(absent)); err != nil {
+				return copied, err
+			}
+			copied = append(copied, absent...)
+		}
+		if len(page) < exchangeReplayPage {
+			return copied, nil
+		}
+	}
 }
 
 // AnalyticsStatus reports progress and counts.

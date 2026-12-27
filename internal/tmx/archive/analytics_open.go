@@ -8,6 +8,7 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/requestlog"
 	log "github.com/sirupsen/logrus"
 )
@@ -61,10 +63,13 @@ func (a *Archive) pokeAnalytics() {
 	}
 }
 
+// analyticsDSN is the configured analytics database ("" when analytics is off).
+func analyticsDSN() string { return strings.TrimSpace(os.Getenv("TMX_ANALYTICS_DSN")) }
+
 // startAnalytics connects to TMX_ANALYTICS_DSN when set. Failures never disable the archive: the
 // open is retried in the background until it succeeds or the archive closes.
 func (a *Archive) startAnalytics(ctx context.Context) {
-	dsn := strings.TrimSpace(os.Getenv("TMX_ANALYTICS_DSN"))
+	dsn := analyticsDSN()
 	if dsn == "" {
 		// Nothing reads the journal: stop the usage-row triggers filling it.
 		if rl := requestlog.Default(); rl != nil {
@@ -92,11 +97,14 @@ func (op *analyticsOpener) attempt(ctx context.Context, a *Archive, dsn string) 
 		if op.failingAt.Load() == 0 {
 			op.failingAt.Store(time.Now().Unix())
 		}
-		op.lastErr.Store(err.Error())
-		step := openStep(err)
-		op.lastStep.Store(step)
-		log.WithError(err).WithFields(log.Fields{"attempt": n, "step": step, "lock_timeout": isLockTimeout(err)}).
-			Warn("tmx analytics: open failed; retrying")
+		// Only our fixed step, class and SQLSTATE leave this function: a driver error can carry
+		// the DSN (a password in its query string, a malformed URL quoted back), so neither the
+		// status endpoint nor the log ever formats it.
+		safe := safeOpenError(err)
+		op.lastErr.Store(safe.Error())
+		op.lastStep.Store(safe.stage)
+		log.WithFields(log.Fields{"attempt": n, "step": safe.stage, "class": safe.class, "sqlstate": safe.state,
+			"lock_timeout": safe.class == "lock_timeout"}).Warn("tmx analytics: open failed; retrying")
 		return ctx.Err() != nil
 	}
 	op.mu.Lock()
@@ -118,6 +126,47 @@ func (op *analyticsOpener) attempt(ctx context.Context, a *Archive, dsn string) 
 		log.Info("tmx analytics: on")
 	}
 	return true
+}
+
+// safeOpenError reduces an open failure to fixed text, as safeWorkerError does for the worker:
+// the step that failed, a class, and the SQLSTATE when the server sent one. Error() is
+// "<step>:<class>[:<SQLSTATE>]"; Unwrap keeps the private cause for in-process diagnosis only.
+func safeOpenError(err error) *workerError {
+	step := openStep(err)
+	if step == "" {
+		step = "open"
+	}
+	step = strings.ReplaceAll(step, " ", "_")
+	state := ""
+	var pg interface{ SQLState() string }
+	if errors.As(err, &pg) {
+		candidate := pg.SQLState()
+		if len(candidate) == 5 && strings.IndexFunc(candidate, func(r rune) bool { return !(r >= '0' && r <= '9' || r >= 'A' && r <= 'Z') }) == -1 {
+			state = candidate
+		}
+	}
+	var parse *pgconn.ParseConfigError
+	var connect *pgconn.ConnectError
+	class := "error"
+	switch {
+	case errors.As(err, &parse):
+		class = "dsn"
+	case state == "55P03":
+		class = "lock_timeout"
+	case strings.HasPrefix(state, "28"):
+		class = "auth"
+	case errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err):
+		class = "timeout"
+	case errors.Is(err, context.Canceled):
+		class = "canceled"
+	case errors.As(err, &connect):
+		class = "connect"
+	case state != "":
+		class = "sql"
+	case lostConnection(err):
+		class = "connection"
+	}
+	return &workerError{stage: step, class: class, state: state, cause: err}
 }
 
 // retry keeps attempting with capped, jittered exponential backoff until an open succeeds or the
