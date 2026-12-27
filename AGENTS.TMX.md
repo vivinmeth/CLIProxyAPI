@@ -112,9 +112,13 @@ working:
   `POST /tmx/analytics/backfill?since=<RFC3339>` replays only archive changes at or after
   `since` (sessions by `updated_at`, proxied sessions by exchange `ts`/`finished_at`, the rest by
   `ingested_at`) plus deletes found by absence, and every archive exchange the analytics mirror
-  lacks, whatever its time (`copyAbsentExchanges`: a keyset walk over `trace_id`, 2,000 keys a
+  lacks, whatever its time (`recoverAbsentExchanges`: a keyset walk over `trace_id`, 2,000 keys a
   page; exchanges are insert-only, so absent is exactly what to copy, and a spooled exchange
-  keeps the time it ran). It skips the request reconcile, the trigram index drop and the
+  keeps the time it ran). No exchange enters the mirror while the proxy work it owes exists
+  nowhere: each page journals an `exchange` entry per missing key, copies, then queues the
+  proxy sessions and deletes those entries in one transaction, and `since` also queues the
+  sessions of pending `exchange` entries; the full backfill queues its proxy sessions before
+  its copy. It skips the request reconcile, the trigram index drop and the
   `failed` replay. Without `since` it is the full backfill; an empty or zero `since` is a 400.
 - **PR ingest + review verdicts** (`internal/tmx/archive/pullrequests.go`, `analytics_prs.go`,
   `review.go`; routes in `internal/api/server_management_tmx_review.go`): PRs stored raw and

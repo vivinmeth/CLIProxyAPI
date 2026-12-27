@@ -1227,11 +1227,10 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 		return nil, err
 	}
 	res.Replayed = len(replay)
-	n, errX := an.exchMirror.copy(ctx, `TRUE`)
-	if errX != nil {
-		return nil, fmt.Errorf("exchanges: %w", errX)
-	}
-	res.Exchanges = int64(n)
+	// Sessions, then every proxied session, are queued before the exchanges are copied, so no
+	// exchange is in the mirror while the work it owes downstream exists nowhere
+	// (recoverAbsentExchanges). Proxy extraction reads the archive's exchanges, not the mirror's,
+	// so the order costs nothing.
 	tag, err := a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref)
 		SELECT 'session', id FROM `+schema+`.sessions ORDER BY started_at NULLS LAST, id`)
 	if err != nil {
@@ -1245,6 +1244,11 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 		return nil, err
 	}
 	res.Proxy, _ = tag.RowsAffected()
+	n, errX := an.exchMirror.copy(ctx, `TRUE`)
+	if errX != nil {
+		return nil, fmt.Errorf("exchanges: %w", errX)
+	}
+	res.Exchanges = int64(n)
 	tag, err = a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref) SELECT 'thread', id FROM `+schema+`.threads`)
 	if err != nil {
 		return nil, err
@@ -1289,7 +1293,7 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 // only what the archive changed at or after since — sessions by updated_at, proxied sessions by
 // exchange ts or finished_at, and threads, commits, prompts, attachments and pull requests by
 // ingested_at (their archive write time) — plus every exchange the mirror lacks, whatever its
-// time, with its proxied session (copyAbsentExchanges: a spooled exchange stored during an outage
+// time, with its proxied session (recoverAbsentExchanges: a spooled exchange stored during an outage
 // keeps the time it ran), and imported sessions, threads and commits the archive no longer has
 // (deletes are found by absence, not by time). Unlike the full backfill it leaves
 // the trigram indexes, the failed entries and the tmx.requests copy alone: usage rows are journaled
@@ -1322,63 +1326,41 @@ func (a *Archive) AnalyticsBackfillSince(ctx context.Context, since time.Time) (
 		return nil, err
 	}
 	res.Replayed = len(replay)
-	copied, err := an.copyAbsentExchanges(ctx)
-	res.Exchanges = int64(len(copied))
+	copied, queued, err := an.recoverAbsentExchanges(ctx)
+	res.Exchanges, res.Proxy = copied, int64(len(queued))
 	if err != nil {
 		return nil, fmt.Errorf("exchanges: %w", err)
 	}
-	// Proxied sessions to extract again: those with an exchange at or after since, and those
-	// of every exchange the walk just copied, whatever its time.
-	proxy := map[string]bool{}
-	rows, err := a.db.QueryContext(ctx, `SELECT DISTINCT CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END
-		FROM `+schema+`.exchanges WHERE method = 'POST' AND (client_session_id <> '' OR session_id <> '')
-			AND (ts >= $1 OR finished_at >= $1)`, since)
+	// Proxied sessions to extract again, past those the walk queued: sessions with an exchange
+	// at or after since, and those of every exchange whose journal entry is still pending (a walk
+	// stopped between its copy and its proxy queue leaves one; so does any exchange the worker
+	// has not reached yet).
+	more, err := queryStrings(ctx, a.db, `SELECT k FROM (
+			SELECT CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END AS k
+			FROM `+schema+`.exchanges WHERE method = 'POST' AND (client_session_id <> '' OR session_id <> '')
+				AND (ts >= $1 OR finished_at >= $1)
+			UNION
+			SELECT CASE WHEN e.client_session_id <> '' THEN e.client_session_id ELSE e.session_id END
+			FROM `+journalTable+` j JOIN `+schema+`.exchanges e ON e.trace_id = j.ref
+			WHERE j.kind = 'exchange' AND e.method = 'POST' AND (e.client_session_id <> '' OR e.session_id <> '')
+		) s ORDER BY k`, since)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var k string
-		if err = rows.Scan(&k); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		proxy[k] = true
-	}
-	if err = closeRows(rows); err != nil {
-		return nil, err
-	}
-	for start := 0; start < len(copied); start += exchangeReplayPage {
-		rows, err = a.db.QueryContext(ctx, `SELECT DISTINCT CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END
-			FROM `+schema+`.exchanges WHERE trace_id = ANY($1::text[]) AND method = 'POST'
-				AND (client_session_id <> '' OR session_id <> '')`,
-			pgTextArray(copied[start:min(start+exchangeReplayPage, len(copied))]))
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var k string
-			if err = rows.Scan(&k); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			proxy[k] = true
-		}
-		if err = closeRows(rows); err != nil {
-			return nil, err
-		}
-	}
-	if len(proxy) > 0 {
-		keys := make([]string, 0, len(proxy))
-		for k := range proxy {
+	keys := make([]string, 0, len(more))
+	for _, k := range more {
+		if !queued[k] {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+	}
+	if len(keys) > 0 {
 		tag, errP := a.db.ExecContext(ctx, `INSERT INTO `+journalTable+` (kind, ref)
 			SELECT 'proxy', k FROM unnest($1::text[]) WITH ORDINALITY AS u(k, n) ORDER BY n`, pgTextArray(keys))
 		if errP != nil {
 			return nil, errP
 		}
-		res.Proxy, _ = tag.RowsAffected()
+		n, _ := tag.RowsAffected()
+		res.Proxy += n
 	}
 	queue := []struct {
 		dst *int64
@@ -1409,9 +1391,10 @@ func (a *Archive) AnalyticsBackfillSince(ctx context.Context, since time.Time) (
 // exchangeReplayPage is how many archive exchange keys one step of the since walk reads.
 const exchangeReplayPage = 2000
 
-// copyAbsentExchanges copies every archive exchange the analytics mirror lacks, and returns the
-// trace ids it copied. The archive keys exchanges by trace_id, an opaque text id, so no key or
-// time bounds what an outage left behind: a spooled exchange is stored with the time it ran,
+// recoverAbsentExchanges copies every archive exchange the analytics mirror lacks into it, and
+// queues the proxied session of each one it copies. It returns how many exchanges it copied and
+// the proxy keys it queued. The archive keys exchanges by trace_id, an opaque text id, so no key
+// or time bounds what an outage left behind: a spooled exchange is stored with the time it ran,
 // hours or days before the write. But exchanges are insert-only (storeExchange inserts ON
 // CONFLICT DO NOTHING; nothing updates them), so a mirror row, once there, equals its archive
 // row, and "absent from the mirror" is exactly the set to copy.
@@ -1422,48 +1405,36 @@ const exchangeReplayPage = 2000
 // mirror has it; a row inserted behind the walk is inserted while analytics runs (this only runs
 // then), so it journals itself and the worker copies it. A row the worker copies meanwhile is
 // either seen as present or copied again by the same idempotent upsert.
-func (an *analytics) copyAbsentExchanges(ctx context.Context) ([]string, error) {
-	var copied []string
+//
+// Mirror presence is never the only record of work still owed. For each page, the missing keys
+// first get 'exchange' journal entries, then the rows are copied, then one archive transaction
+// queues their proxied sessions and deletes those entries. A stop at any point leaves each copied
+// exchange either with its proxy queued or with its entry pending; the worker turns a pending
+// entry into the proxy (copy, then proxy handoff and acknowledgment in one transaction), and so
+// does the next since call (AnalyticsBackfillSince queues the sessions of pending entries).
+func (an *analytics) recoverAbsentExchanges(ctx context.Context) (int64, map[string]bool, error) {
+	var copied int64
+	queued := map[string]bool{}
 	pageSQL := `SELECT trace_id FROM ` + schema + `.exchanges ORDER BY trace_id LIMIT ` + fmt.Sprint(exchangeReplayPage)
 	var args []any
 	for {
-		rows, err := an.a.db.QueryContext(ctx, pageSQL, args...)
+		page, err := queryStrings(ctx, an.a.db, pageSQL, args...)
 		if err != nil {
-			return copied, err
-		}
-		var page []string
-		for rows.Next() {
-			var id string
-			if err = rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return copied, err
-			}
-			page = append(page, id)
-		}
-		if err = closeRows(rows); err != nil {
-			return copied, err
+			return copied, queued, err
 		}
 		if len(page) == 0 {
-			return copied, nil
+			return copied, queued, nil
 		}
 		// The first page has no lower bound, so even an empty trace id is read.
 		pageSQL = `SELECT trace_id FROM ` + schema + `.exchanges WHERE trace_id > $1 ORDER BY trace_id LIMIT ` + fmt.Sprint(exchangeReplayPage)
 		args = []any{page[len(page)-1]}
-		held := map[string]bool{}
-		rows, err = an.db.QueryContext(ctx, `SELECT trace_id FROM exchanges WHERE trace_id = ANY($1::text[])`, pgTextArray(page))
+		heldList, err := queryStrings(ctx, an.db, `SELECT trace_id FROM exchanges WHERE trace_id = ANY($1::text[])`, pgTextArray(page))
 		if err != nil {
-			return copied, err
+			return copied, queued, err
 		}
-		for rows.Next() {
-			var id string
-			if err = rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return copied, err
-			}
+		held := make(map[string]bool, len(heldList))
+		for _, id := range heldList {
 			held[id] = true
-		}
-		if err = closeRows(rows); err != nil {
-			return copied, err
 		}
 		absent := make([]string, 0, len(page)-len(held))
 		for _, id := range page {
@@ -1472,15 +1443,71 @@ func (an *analytics) copyAbsentExchanges(ctx context.Context) ([]string, error) 
 			}
 		}
 		if len(absent) > 0 {
-			if _, err = an.exchMirror.copy(ctx, `trace_id = ANY($1::text[])`, pgTextArray(absent)); err != nil {
-				return copied, err
+			keys, errR := an.recoverExchangePage(ctx, absent)
+			if errR != nil {
+				return copied, queued, errR
 			}
-			copied = append(copied, absent...)
+			copied += int64(len(absent))
+			for _, k := range keys {
+				queued[k] = true
+			}
 		}
 		if len(page) < exchangeReplayPage {
-			return copied, nil
+			return copied, queued, nil
 		}
 	}
+}
+
+// recoverExchangePage records, copies and hands off one page of missing exchanges, in that order
+// (recoverAbsentExchanges); it returns the proxy keys it queued.
+func (an *analytics) recoverExchangePage(ctx context.Context, absent []string) ([]string, error) {
+	ids, err := queryStrings(ctx, an.a.db, `INSERT INTO `+journalTable+` (kind, ref)
+		SELECT 'exchange', r FROM unnest($1::text[]) WITH ORDINALITY AS u(r, n) ORDER BY n RETURNING id::text`, pgTextArray(absent))
+	if err != nil {
+		return nil, err
+	}
+	if _, err = an.exchMirror.copy(ctx, `trace_id = ANY($1::text[])`, pgTextArray(absent)); err != nil {
+		return nil, err
+	}
+	tx, err := an.a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	keys, err := queryStrings(ctx, tx, `INSERT INTO `+journalTable+` (kind, ref)
+		SELECT 'proxy', k FROM (SELECT DISTINCT CASE WHEN client_session_id <> '' THEN client_session_id ELSE session_id END AS k
+			FROM `+schema+`.exchanges WHERE trace_id = ANY($1::text[]) AND method = 'POST'
+				AND (client_session_id <> '' OR session_id <> '')) s ORDER BY k RETURNING ref`, pgTextArray(absent))
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM `+journalTable+` WHERE id = ANY($1::bigint[])`, "{"+strings.Join(ids, ",")+"}"); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+// queryStrings returns a one-column query's rows as strings.
+func queryStrings(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, query string, args ...any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for rows.Next() {
+		var s string
+		if err = rows.Scan(&s); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, closeRows(rows)
 }
 
 // AnalyticsStatus reports progress and counts.
