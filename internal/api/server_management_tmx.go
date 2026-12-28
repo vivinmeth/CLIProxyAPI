@@ -772,6 +772,19 @@ func tmxThreadDelete(c *gin.Context, a *archive.Archive) {
 }
 
 func tmxSessionList(c *gin.Context, a *archive.Archive) {
+	tmxSessionListWith(c, a.ListSessions)
+}
+
+func tmxSessionListWith(c *gin.Context, list func(context.Context, string, string, time.Time, int, string, bool) ([]archive.SessionSummary, string, error)) {
+	counts := true
+	if raw := strings.TrimSpace(c.Query("counts")); raw != "" {
+		var err error
+		counts, err = strconv.ParseBool(raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "counts must be a boolean"})
+			return
+		}
+	}
 	since := time.Unix(0, 0)
 	if raw := strings.TrimSpace(c.Query("since")); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
@@ -782,8 +795,8 @@ func tmxSessionList(c *gin.Context, a *archive.Archive) {
 		since = time.Unix(n, 0)
 	}
 	limit, _ := strconv.Atoi(c.Query("limit"))
-	items, next, err := a.ListSessions(c.Request.Context(), c.Query("harness"), c.Query("machine"), since, limit,
-		strings.TrimSpace(c.Query("cursor")))
+	items, next, err := list(c.Request.Context(), c.Query("harness"), c.Query("machine"), since, limit,
+		strings.TrimSpace(c.Query("cursor")), !counts)
 	switch {
 	case errors.Is(err, archive.ErrBadCursor):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

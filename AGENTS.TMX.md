@@ -29,7 +29,10 @@ working:
   `internal/api/server_management_tmx.go`; hooks in `server_management_v8.go`, `cmd/server/main.go`.
   `../wiki/observability-plan.md`.
 - **Archive** (`internal/tmx/archive/`, `internal/tmx/capture/`): full exchange capture + session
-  ingest. Hooks: `capture.Enabled()` in the request-log gates in
+  ingest. `GET /v8/management/tmx/archive/sessions?counts=false` skips per-session message counts
+  for metadata-only callers and returns `messages: null`; absent or true keeps exact numeric counts,
+  including zero. Paging and filters are the same on both paths.
+  Hooks: `capture.Enabled()` in the request-log gates in
   `runtime/executor/helps/logging_helpers.go`, `sdk/api/handlers/handlers.go`,
   `openai/openai_responses_websocket.go`, `middleware/request_logging.go` (capture reads bodies
   on every route; upstream's matched-route gate limits only request logs); the response writer calls

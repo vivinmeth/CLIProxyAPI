@@ -3,14 +3,14 @@ package archive
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/requestlog"
-	"github.com/tidwall/gjson"
 )
 
 // SessionIngest is the body of PUT /v8/management/tmx/archive/sessions. See
@@ -341,7 +341,7 @@ func validateMessage(m MessageIngest, seen map[string]bool) string {
 	case (len(m.Usage) > 0 && !json.Valid(m.Usage)) || (len(m.Metadata) > 0 && !json.Valid(m.Metadata)):
 		return "usage/metadata is not valid JSON"
 	}
-	if b := gjson.GetBytes(m.Usage, "billing").String(); !requestlog.ValidBilling(strings.TrimSpace(b)) {
+	if b := ojson.GetBytes(m.Usage, "billing").String(); !requestlog.ValidBilling(strings.TrimSpace(b)) {
 		return "billing must be subscription, api_key, local or free"
 	}
 	return ""
@@ -444,16 +444,17 @@ type SessionSummary struct {
 	StartedAt      *time.Time      `json:"started_at"`
 	EndedAt        *time.Time      `json:"ended_at"`
 	Metadata       json.RawMessage `json:"metadata"`
-	Messages       int64           `json:"messages"`
+	Messages       *int64          `json:"messages"`
 	UpdatedAt      time.Time       `json:"updated_at"`
 }
 
 // ListSessions lists ingested sessions, most recently updated first, a page at a time: pass the
 // returned next cursor back to get the following page ("" = no more). Paging is by
 // (updated_at, id), so a session re-imported while paging moves to the front instead of shifting
-// the pages after it.
+// the pages after it. skipCounts avoids reading session_messages and returns messages: null;
+// otherwise messages is the exact count, including zero.
 func (a *Archive) ListSessions(ctx context.Context, harness, machine string, since time.Time, limit int,
-	cursor string) ([]SessionSummary, string, error) {
+	cursor string, skipCounts bool) ([]SessionSummary, string, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
@@ -461,13 +462,7 @@ func (a *Archive) ListSessions(ctx context.Context, harness, machine string, sin
 	if err != nil {
 		return nil, "", err
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT s.id, s.harness, s.external_id, s.harness_version,
-		s.machine, s.project, s.cwd, s.title, s.via_proxy, s.started_at, s.ended_at, s.metadata,
-		(SELECT count(*) FROM `+schema+`.session_messages m WHERE m.session_id = s.id), s.updated_at
-		FROM `+schema+`.sessions s
-		WHERE ($1 = '' OR s.harness = $1) AND ($2 = '' OR s.machine = $2) AND s.updated_at >= $3
-			AND ($5 = '' OR (s.updated_at, s.id) < ($6, $5))
-		ORDER BY s.updated_at DESC, s.id DESC LIMIT $4`, harness, machine, since, limit+1, beforeID, before)
+	rows, err := a.db.QueryContext(ctx, sessionListQuery(skipCounts), harness, machine, since, limit+1, beforeID, before)
 	if err != nil {
 		return nil, "", err
 	}
@@ -493,6 +488,20 @@ func (a *Archive) ListSessions(ctx context.Context, harness, machine string, sin
 		next = encodeCursor(last.UpdatedAt, last.ID)
 	}
 	return out, next, nil
+}
+
+func sessionListQuery(skipCounts bool) string {
+	count := `(SELECT count(*) FROM ` + schema + `.session_messages m WHERE m.session_id = s.id)`
+	if skipCounts {
+		count = `NULL::bigint`
+	}
+	return `SELECT s.id, s.harness, s.external_id, s.harness_version,
+		s.machine, s.project, s.cwd, s.title, s.via_proxy, s.started_at, s.ended_at, s.metadata,
+		` + count + `, s.updated_at
+		FROM ` + schema + `.sessions s
+		WHERE ($1 = '' OR s.harness = $1) AND ($2 = '' OR s.machine = $2) AND s.updated_at >= $3
+			AND ($5 = '' OR (s.updated_at, s.id) < ($6, $5))
+		ORDER BY s.updated_at DESC, s.id DESC LIMIT $4`
 }
 
 // StoredMessage is a message as returned by GetSession.
