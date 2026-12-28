@@ -2,12 +2,12 @@ package archive
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tmx/requestlog"
 )
 
@@ -204,7 +204,7 @@ func TestListSessionsPages(t *testing.T) {
 	seen := map[string]bool{}
 	cursor, pages := "", 0
 	for {
-		items, next, err := a.ListSessions(ctx, "nanx-app", "sonofanton", time.Unix(0, 0), 3, cursor)
+		items, next, err := a.ListSessions(ctx, "nanx-app", "sonofanton", time.Unix(0, 0), 3, cursor, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -223,7 +223,7 @@ func TestListSessionsPages(t *testing.T) {
 	if len(seen) != 7 || pages != 3 {
 		t.Fatalf("listed %d sessions in %d pages", len(seen), pages)
 	}
-	if _, _, err := a.ListSessions(ctx, "", "", time.Unix(0, 0), 3, "not-a-cursor"); !errors.Is(err, ErrBadCursor) {
+	if _, _, err := a.ListSessions(ctx, "", "", time.Unix(0, 0), 3, "not-a-cursor", false); !errors.Is(err, ErrBadCursor) {
 		t.Fatalf("bad cursor = %v", err)
 	}
 }
