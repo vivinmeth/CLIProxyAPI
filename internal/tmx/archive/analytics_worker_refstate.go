@@ -242,7 +242,8 @@ func (an *analytics) journalPresent(ctx context.Context, ids []int64) (map[int64
 // applies the final transition only to units whose entries are all gone, so the COMMIT landed.
 // One still there means it rolled back (it was one transaction), and the record stays as the
 // rerun will find it. A readback that fails changes nothing; reconcileRefs settles the records
-// on a later pass. It runs on its own budget: the finalize's may be what ran out.
+// on a later pass. It runs on its own refCheck deadline: the finalize's may be what ran out, and
+// a slow readback must not hold up the pass for longer than reconcileRefs may.
 func (an *analytics) settleUnclear(units []*journalUnit) {
 	var acked []*journalUnit
 	var ids []int64
@@ -257,7 +258,7 @@ func (an *analytics) settleUnclear(units []*journalUnit) {
 	if len(acked) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), an.limits().finalize)
+	ctx, cancel := context.WithTimeout(context.Background(), an.limits().refCheck)
 	defer cancel()
 	if err := an.boundary(ctx, "ack_readback"); err != nil {
 		return
@@ -286,27 +287,45 @@ func (an *analytics) settleUnclear(units []*journalUnit) {
 // clears them), drops the record; any other failed row is a dead-letter, which leaves it
 // unqueued for the cap. Without it such a record would stay queued for good: listed as a stall
 // with nothing held, and outside the failed-row bound on unqueued records. Reads use primary
-// keys only; any read error leaves every record for the next pass. The caller holds the worker
-// lock (every other writer does too); no DB I/O runs under refMu.
-func (an *analytics) reconcileRefs(ctx context.Context) {
+// keys only. The caller holds the worker lock (every other writer does too); no DB I/O runs
+// under refMu.
+//
+// It is bounded (FLT-1279 Sol v2 r2): its reads run on their own refCheck deadline, never the
+// pass's budget, so a locked or slow table delays the pass's other work by at most that; and
+// each pass checks at most refCheckBatch records, in key order from refCursor and wrapping, so
+// every record is checked within ceil(records/batch) passes. A read error or the deadline leaves
+// the batch unchanged and the cursor where it was, for the next pass.
+func (an *analytics) reconcileRefs() {
 	type snap struct {
 		key journalRef
 		ids []int64
 		at  time.Time
 	}
 	var queued []snap
-	var ids []int64
 	an.worker.refMu.Lock()
 	for key, st := range an.worker.refs {
 		if st.open() && st.queued && len(st.ids) > 0 {
 			queued = append(queued, snap{key, st.ids, st.at})
-			ids = append(ids, st.ids...)
 		}
 	}
 	an.worker.refMu.Unlock()
 	if len(queued) == 0 {
 		return
 	}
+	less := func(a, b journalRef) bool { return a.kind < b.kind || a.kind == b.kind && a.ref < b.ref }
+	sort.Slice(queued, func(i, j int) bool { return less(queued[i].key, queued[j].key) })
+	start := sort.Search(len(queued), func(i int) bool { return less(an.worker.refCursor, queued[i].key) })
+	l := an.limits()
+	batch := make([]snap, 0, min(l.refCheckBatch, len(queued)))
+	var ids []int64
+	for i := 0; i < len(queued) && len(batch) < l.refCheckBatch; i++ {
+		s := queued[(start+i)%len(queued)]
+		batch = append(batch, s)
+		ids = append(ids, s.ids...)
+	}
+	queued = batch
+	ctx, cancel := context.WithTimeout(an.ctx, l.refCheck)
+	defer cancel()
 	present, err := an.journalPresent(ctx, ids)
 	if err != nil {
 		return
@@ -323,7 +342,9 @@ func (an *analytics) reconcileRefs(ctx context.Context) {
 			goneIDs = append(goneIDs, s.ids...)
 		}
 	}
+	last := queued[len(queued)-1].key
 	if len(gone) == 0 {
+		an.worker.refCursor = last
 		return
 	}
 	rows, err := an.db.QueryContext(ctx, `SELECT journal_id, error FROM failed WHERE journal_id = ANY($1::bigint[])`, pgInt64Array(goneIDs))
@@ -343,6 +364,7 @@ func (an *analytics) reconcileRefs(ctx context.Context) {
 	if closeRows(rows) != nil {
 		return
 	}
+	an.worker.refCursor = last
 	for _, s := range gone {
 		deadLetter := false
 		for _, id := range s.ids {

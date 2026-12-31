@@ -38,5 +38,9 @@ func workerLimitsFromEnv() workerLimits {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_SESSION_PARK_MESSAGES"))); err == nil && n >= 1 && n <= maxParkMessages {
 		l.parkMessages = n
 	}
+	l.refCheck = duration("TMX_ANALYTICS_REF_CHECK_TIMEOUT", l.refCheck)
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_REF_CHECK_BATCH"))); err == nil && n >= 1 && n <= maxRefCheckBatch {
+		l.refCheckBatch = n
+	}
 	return l
 }

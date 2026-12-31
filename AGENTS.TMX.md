@@ -101,10 +101,17 @@ working:
   IDs back: all gone means the COMMIT landed, and the finalize's transition applies. When that
   read fails too, each pass (idle ones included) starts by checking queued records' IDs by
   primary key: a record whose entries are all gone settles from their `failed` rows (a parked
-  row or none drops it; any other row leaves it unqueued for the cap). A capped run, which never
-  works, still marks its record queued, without adding a deadline. A restart drops every
-  record, as it always reset deadline counts. A record kept only for the cap lives until a replay or a restart; each such
-  record has its terminal `failed` row, so the failed table bounds them.
+  row or none drops it; any other row leaves it unqueued for the cap). Both reads run on their
+  own deadline, `TMX_ANALYTICS_REF_CHECK_TIMEOUT` (default `250ms`, positive Go duration up to
+  `30m`), never the pass's budget, so a locked or slow `failed` or journal table delays the
+  pass's other work by at most that. Each pass checks at most `TMX_ANALYTICS_REF_CHECK_BATCH`
+  records (default `500`, accepts 1..10000), resuming in key order after the last one checked
+  and wrapping, so every record is checked within ceil(records/batch) passes. A read error or
+  the deadline leaves the batch, and where the next pass resumes, unchanged. A capped run,
+  which never works, still marks its record queued, without adding a deadline. A restart drops
+  every record, as it always reset deadline counts. A record kept only for the cap lives until
+  a replay or a restart; each such record has its terminal `failed` row, so the failed table
+  bounds them.
   Stalls (FLT-1279, ruling 930): maintenance units run in three tiers, each in class and
   selection order, while the shared `30m` budget lasts: fresh units of classes that haven't
   stalled in the pass; then fresh units of a class that stalled in the pass (one of its units

@@ -34,6 +34,11 @@ type workerLimits struct {
 	parkMessages int
 	// sizeCheck bounds the cheap size check of one pass's session units (parkOversized).
 	sizeCheck time.Duration
+	// refCheck bounds one pass's check of ref records whose acknowledgment never applied
+	// (reconcileRefs), on its own deadline, so a slow or locked read never holds up the pass's
+	// other work for longer; refCheckBatch is the most records one pass checks.
+	refCheck      time.Duration
+	refCheckBatch int
 }
 
 // defaultReconcileBudget gives prod's 6.56M-row tmx.requests (FLT-1216) 2x headroom at 109k
@@ -49,7 +54,15 @@ var defaultWorkerLimits = workerLimits{
 	extended: 5 * time.Minute, finalize: 10 * time.Second, deferFor: 60 * time.Second,
 	reconcile: defaultReconcileBudget, deadlineDeferrals: 3, rawWindows: defaultRawWindows,
 	parkMessages: defaultParkMessages, sizeCheck: 15 * time.Second,
+	refCheck: 250 * time.Millisecond, refCheckBatch: defaultRefCheckBatch,
 }
+
+// defaultRefCheckBatch keeps each pass's ref-record check to two primary-key reads of at most
+// this many records' entry IDs; the cursor reaches every record within ceil(records/batch) passes.
+const defaultRefCheckBatch = 500
+
+// maxRefCheckBatch is the largest TMX_ANALYTICS_REF_CHECK_BATCH accepted.
+const maxRefCheckBatch = 10000
 
 // defaultParkMessages stays under Prefetch's prefetchMaxBatch (20,000 hashes, counting each
 // message's manifest and its leaves), past which the rest of a session is read from R2 one blob
@@ -88,6 +101,9 @@ type workerState struct {
 	// alone, never the worker lock, so it reads records while a pass runs.
 	refMu sync.Mutex
 	refs  map[journalRef]*refState
+	// refCursor is the last record reconcileRefs checked; its next pass resumes after it, in key
+	// order. Only reconcileRefs uses it, under the worker lock.
+	refCursor journalRef
 	// Synchronous test boundary, never an abandoned-work goroutine.
 	hook func(context.Context, string) error
 }
@@ -779,8 +795,9 @@ func (an *analytics) step() (bool, error) {
 	if err != nil {
 		return false, safeWorkerError("select", err)
 	}
-	// Records whose acknowledgment never applied settle first, idle passes included.
-	an.reconcileRefs(ctx)
+	// Records whose acknowledgment never applied settle first, idle passes included, on their own
+	// short deadline: a failed or slow check leaves them for the next pass and the work goes on.
+	an.reconcileRefs()
 	classes := makeUnits(entries)
 	var unknownKinds int64
 	for kind, us := range classes {
