@@ -74,14 +74,25 @@ working:
   new one; the full backfill leaves parked rows alone. Only `POST /tmx/analytics/unpark`
   (`ref=` repeatable, else all parked) brings one back: it queues it and lets its next unit
   skip the size check once (in memory: a restart first parks it again). Parked rows stay until
-  the session extracts, when the usual cleanup removes them. A failed size check parks nothing.
-  Stalls (FLT-1279, ruling 930): a unit whose ref used its whole budget before, and the rest
-  of a class once one of its units uses its whole budget in the pass, run in a slow lane after
-  every fresh unit of every class, while the shared `30m` budget lasts. `/tmx/analytics/status`
-  adds `journal_backlog_by_kind`, `parked_sessions` (distinct parked refs; -1 if unreadable),
-  `sessions_parked` (since boot), `session_park_messages` and `stalled_classes` (`kind`,
-  `since`, `stalled_secs`, `held_units` of its last pass, `journal_entries`, `updated`), listing
-  a class while it holds journal entries; a pass that runs its units without a stall clears it.
+  the session extracts, when the usual cleanup removes them. A failed or timed-out size check
+  (`15s` for one pass's checks) never lets a unit run unjudged: a ref known to be parked stays
+  parked and is acknowledged, and every other unit it couldn't judge defers (`not_before` moves
+  on, no attempt used).
+  Stalls (FLT-1279, ruling 930): maintenance units run in three tiers, each in class and
+  selection order, while the shared `30m` budget lasts: fresh units of classes that haven't
+  stalled in the pass; then fresh units of a class that stalled in the pass (one of its units
+  used its whole own budget), so they wait behind later classes but never behind a known
+  staller; then known stallers (refs that used their whole budget in an earlier pass, on the
+  extended budget). `/tmx/analytics/status` adds `journal_backlog_by_kind`, `parked_sessions`
+  (distinct parked refs; -1 if unreadable), `sessions_parked` (since boot),
+  `session_park_messages` and `stalled_classes` (`kind`, `since`, `stalled_secs`, `held_units`
+  of its last pass, `journal_entries`, `updated`), listing a class while it holds journal
+  entries. Only a pass that starts every unit of the class, with none stalling, clears it; a
+  pass that never reaches the class (an earlier class used the budget) keeps it.
+  Not covered by F1: proxied sessions (`proxy`) aren't size-checked. Their extraction learns
+  its message count only by reading and rebuilding the whole request body from R2, so no check
+  can run before that read, and their cost is the body, not the pending messages. Raw-class
+  (`request`, `exchange`) stalls aren't tracked or shown (FLT-1503).
   `TMX_ANALYTICS_RAW_INTERVAL` defaults to `30s` (positive Go duration, at most `30m`;
   invalid values use the default, read once per worker). After that interval since a raw
   turn finished, the next maintenance-unit boundary runs a raw turn before more maintenance.

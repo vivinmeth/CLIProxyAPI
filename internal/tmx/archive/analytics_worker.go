@@ -769,10 +769,11 @@ func (an *analytics) step() (bool, error) {
 	}
 
 	// Oversized sessions are parked and acknowledged before any maintenance unit runs, so none
-	// of them is prefetched or extracted (FLT-1279).
-	parked, rest := an.parkOversized(classes["session"])
+	// of them is prefetched or extracted, and sessions the size check couldn't judge defer
+	// (FLT-1279).
+	sized, rest := an.parkOversized(classes["session"])
 	classes["session"] = rest
-	if err = an.finalizePhase(parked); err != nil {
+	if err = an.finalizePhase(sized); err != nil {
 		return false, err
 	}
 
@@ -803,13 +804,15 @@ func (an *analytics) step() (bool, error) {
 	legacyCtx, legacyCancel := context.WithTimeout(an.ctx, an.limits().legacy)
 	defer legacyCancel()
 	// A stalled unit or class never runs ahead of the units behind it (FLT-1279, ruling 930).
-	// A unit that used its whole budget before (it now runs on the extended one) waits in the
-	// slow lane, after every fresh unit of every class. A class stalls in this pass once one of
-	// its units uses its whole own budget; its remaining units join the slow lane too. The slow
-	// lane runs in class and selection order while the shared budget lasts; units it can't reach
-	// stay unacknowledged for the next pass, as before.
+	// Units run in three tiers, each in class and selection order, while the shared budget lasts:
+	//  1. fresh units of classes that haven't stalled in this pass;
+	//  2. fresh units of a class that stalled in this pass (one of its units used its whole own
+	//     budget): they wait behind the later classes' fresh units, never behind a known staller;
+	//  3. known stallers: units whose ref used its whole budget in an earlier pass (they run on
+	//     the extended budget).
+	// Units the budget doesn't reach stay unacknowledged for the next pass, as before.
 	stalled := map[string]bool{}
-	var slow []*journalUnit
+	var deferredFresh, known []*journalUnit
 	admit := func(u *journalUnit) {
 		if rawErr != nil || legacyCtx.Err() != nil || an.worker.stopping.Load() {
 			return
@@ -822,14 +825,20 @@ func (an *analytics) step() (bool, error) {
 	for _, kind := range maintenanceKinds {
 		for _, u := range classes[kind] {
 			legacy = append(legacy, u)
-			if stalled[kind] || an.stalledBefore(u) {
-				slow = append(slow, u)
-				continue
+			switch {
+			case an.stalledBefore(u):
+				known = append(known, u)
+			case stalled[kind]:
+				deferredFresh = append(deferredFresh, u)
+			default:
+				admit(u)
 			}
-			admit(u)
 		}
 	}
-	for _, u := range slow {
+	for _, u := range deferredFresh {
+		admit(u)
+	}
+	for _, u := range known {
 		admit(u)
 	}
 	if err = an.finalizePhase(legacy); err != nil {
@@ -842,7 +851,7 @@ func (an *analytics) step() (bool, error) {
 	an.worker.passes.Add(1)
 	an.worker.completedAt.Store(time.Now().Unix())
 	// An exchange ack may have inserted proxy obligations; another selection sees those.
-	return len(raw)+len(parked)+len(legacy) > 0 && !an.worker.stopping.Load(), nil
+	return len(raw)+len(sized)+len(legacy) > 0 && !an.worker.stopping.Load(), nil
 }
 
 // maintenanceKinds is the serial maintenance order after the reconcile.
@@ -861,8 +870,9 @@ type classStall struct {
 }
 
 // recordStalls updates each class that had units in this pass: a stalled class keeps its first
-// stall time and records the units it still holds; a class whose units all ran without a stall
-// is cleared. A class with no units in the pass keeps its state.
+// stall time and records the units it still holds; a class is cleared only when every one of
+// its units ran in this pass without a stall. A class with no units in the pass, or with units
+// the pass never started (an earlier class used the shared budget), keeps its state.
 func (an *analytics) recordStalls(classes map[string][]*journalUnit, stalled map[string]bool) {
 	now := time.Now()
 	an.worker.stallMu.Lock()
@@ -873,7 +883,13 @@ func (an *analytics) recordStalls(classes map[string][]*journalUnit, stalled map
 			continue
 		}
 		if !stalled[kind] {
-			delete(an.worker.stalls, kind)
+			ranAll := true
+			for _, u := range units {
+				ranAll = ranAll && u.outcome != workUnstarted
+			}
+			if ranAll {
+				delete(an.worker.stalls, kind)
+			}
 			continue
 		}
 		held := 0
@@ -894,13 +910,15 @@ func (an *analytics) recordStalls(classes map[string][]*journalUnit, stalled map
 	}
 }
 
-// parkOversized splits a pass's session units into those to park and the rest. A session is
-// parked when its pending work, the messages after the prefix analytics already holds
-// unchanged, is over parkMessages; one with a parked record already is acknowledged again
-// without a new one, so a parked session comes back only through an explicit unpark. It reads
-// only primary and analytics rows, never a blob. A failed check parks nothing: the units run as
-// before, under their deadline cap.
-func (an *analytics) parkOversized(units []*journalUnit) (parked, rest []*journalUnit) {
+// parkOversized gives each of a pass's session units a size verdict before any of them runs.
+// A session is parked when its pending work, the messages after the prefix analytics already
+// holds unchanged, is over parkMessages; one with a parked record already is acknowledged
+// again without a new one, so a parked session comes back only through an explicit unpark. A
+// unit the check can't judge (a failed or timed-out query) defers like a budget deferral, with
+// no attempt used, so it is never extracted unchecked; a ref known to be parked stays parked
+// whatever else fails. Parked and deferred units come back as settled, to finalize at once; the
+// rest run. It reads only primary and analytics rows, never a blob.
+func (an *analytics) parkOversized(units []*journalUnit) (settled, rest []*journalUnit) {
 	if len(units) == 0 {
 		return nil, units
 	}
@@ -917,60 +935,39 @@ func (an *analytics) parkOversized(units []*journalUnit) (parked, rest []*journa
 	if len(refs) == 0 {
 		return nil, units
 	}
+	checkFailed := func(err error) {
+		log.WithField("error", safeWorkerError("size_check", err).Error()).Warn("tmx analytics: session size check failed, deferring the sessions it couldn't judge")
+	}
+	// isParked stays nil when the parked records can't be read: then no ref can be judged.
+	var isParked map[string]bool
 	already, err := queryStrings(ctx, an.db, `SELECT DISTINCT ref FROM failed
 		WHERE kind = 'session' AND error = $1 AND ref = ANY($2::text[])`, parkedError, pgTextArray(refs))
 	if err != nil {
-		log.WithField("error", safeWorkerError("size_check", err).Error()).Warn("tmx analytics: session size check failed, parking none")
-		return nil, units
-	}
-	isParked := map[string]bool{}
-	for _, ref := range already {
-		isParked[ref] = true
+		checkFailed(err)
+	} else {
+		isParked = map[string]bool{}
+		for _, ref := range already {
+			isParked[ref] = true
+		}
 	}
 	// Total messages bound pending work from above, so only sessions over the cap need more
-	// checks; the exact prefix reads every message row's digest.
-	total := map[string]int{}
-	rows, err := an.a.db.QueryContext(ctx, `SELECT session_id, count(*) FROM `+schema+`.session_messages
-		WHERE session_id = ANY($1::text[]) GROUP BY session_id`, pgTextArray(refs))
-	if err == nil {
-		for rows.Next() {
-			var id string
-			var n int
-			if err = rows.Scan(&id, &n); err != nil {
-				break
-			}
-			total[id] = n
+	// checks; the exact prefix reads every message row's digest. The stored copy bounds pending
+	// work from below: the unchanged prefix is never longer than it, so a session whose total
+	// exceeds its stored messages by more than the cap is parked without reading its rows (one
+	// never extracted, or extracted by an older version, stores 0).
+	sized := false
+	var total, stored map[string]int
+	if isParked != nil {
+		if total, err = countByID(ctx, an.a.db, `SELECT session_id, count(*) FROM `+schema+`.session_messages
+			WHERE session_id = ANY($1::text[]) GROUP BY session_id`, pgTextArray(refs)); err == nil {
+			stored, err = countByID(ctx, an.db, `SELECT id, CASE WHEN version = $2 THEN messages ELSE 0 END FROM sessions
+				WHERE id = ANY($1::text[])`, pgTextArray(refs), analyticsVersion)
 		}
-		if errC := closeRows(rows); err == nil {
-			err = errC
+		if err != nil {
+			checkFailed(err)
+		} else {
+			sized = true
 		}
-	}
-	if err != nil {
-		log.WithField("error", safeWorkerError("size_check", err).Error()).Warn("tmx analytics: session size check failed, parking none")
-		return nil, units
-	}
-	// The stored copy bounds pending work from below: the unchanged prefix is never longer than
-	// it, so a session whose total exceeds its stored messages by more than the cap is parked
-	// without reading its rows (one never extracted, or extracted by an older version, stores 0).
-	stored := map[string]int{}
-	rows, err = an.db.QueryContext(ctx, `SELECT id, CASE WHEN version = $2 THEN messages ELSE 0 END FROM sessions
-		WHERE id = ANY($1::text[])`, pgTextArray(refs), analyticsVersion)
-	if err == nil {
-		for rows.Next() {
-			var id string
-			var n int
-			if err = rows.Scan(&id, &n); err != nil {
-				break
-			}
-			stored[id] = n
-		}
-		if errC := closeRows(rows); err == nil {
-			err = errC
-		}
-	}
-	if err != nil {
-		log.WithField("error", safeWorkerError("size_check", err).Error()).Warn("tmx analytics: session size check failed, parking none")
-		return nil, units
 	}
 	for _, u := range units {
 		ref := u.entries[0].ref
@@ -978,25 +975,48 @@ func (an *analytics) parkOversized(units []*journalUnit) (parked, rest []*journa
 		case an.worker.unparked[ref]:
 		case isParked[ref]:
 			u.outcome, u.parkRecord = workParked, false
+		case !sized:
+			u.outcome = workDeferred
 		case total[ref]-stored[ref] > l.parkMessages:
 			u.outcome, u.parkRecord = workParked, true
 			log.WithFields(log.Fields{"kind": "session", "ref": ref, "pending_at_least": total[ref] - stored[ref], "cap": l.parkMessages}).Warn("tmx analytics: parked an oversized session")
 		case total[ref] > l.parkMessages:
 			pending, errP := an.pendingImported(ctx, ref)
-			if errP != nil {
-				log.WithFields(log.Fields{"ref": ref, "error": safeWorkerError("size_check", errP).Error()}).Warn("tmx analytics: session size check failed, not parking it")
-			} else if pending > l.parkMessages {
+			switch {
+			case errP != nil:
+				u.outcome = workDeferred
+				log.WithFields(log.Fields{"ref": ref, "error": safeWorkerError("size_check", errP).Error()}).Warn("tmx analytics: session size check failed, deferring it")
+			case pending > l.parkMessages:
 				u.outcome, u.parkRecord = workParked, true
 				log.WithFields(log.Fields{"kind": "session", "ref": ref, "pending": pending, "cap": l.parkMessages}).Warn("tmx analytics: parked an oversized session")
 			}
 		}
-		if u.outcome == workParked {
-			parked = append(parked, u)
-		} else {
+		if u.outcome == workUnstarted {
 			rest = append(rest, u)
+		} else {
+			settled = append(settled, u)
 		}
 	}
-	return parked, rest
+	return settled, rest
+}
+
+// countByID reads (id, count) rows into a map.
+func countByID(ctx context.Context, db *sql.DB, query string, args ...any) (map[string]int, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if err = rows.Scan(&id, &n); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out[id] = n
+	}
+	return out, closeRows(rows)
 }
 
 // pendingImported counts an imported session's messages after the prefix analytics already
