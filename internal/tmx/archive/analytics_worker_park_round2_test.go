@@ -88,7 +88,9 @@ func TestWorkerFreshUnitRunsBeforeKnownStallerAfterClassStall(t *testing.T) {
 	_, an := openTestAnalytics(t)
 	t.Cleanup(an.cancel)
 	l := defaultWorkerLimits
-	l.legacy, l.expensive, l.extended = 700*time.Millisecond, 100*time.Millisecond, 2*time.Second
+	// The shared budget caps every unit's deadline: 1.5s keeps the known staller's above the 1s
+	// the hook tells it apart by, and its retry still uses up the rest of the pass.
+	l.legacy, l.expensive, l.extended = 1500*time.Millisecond, 100*time.Millisecond, 2*time.Second
 	an.worker.limits = &l
 	var order []string
 	mode, newSeen := "stall", false
