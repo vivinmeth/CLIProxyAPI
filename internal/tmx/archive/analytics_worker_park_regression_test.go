@@ -83,8 +83,9 @@ func TestWorkerParksOversizedSessionBeforePrefetch(t *testing.T) {
 	if n := workerCount(t, an, `SELECT count(*) FROM sessions WHERE id=$1`, ref); n != 0 {
 		t.Fatal("parked session was extracted")
 	}
-	if n := workerCount(t, an, `SELECT count(*) FROM tmx_archive.session_messages WHERE session_id=$1`, ref); n != 5 {
-		t.Fatalf("archive source not preserved: %d messages", n)
+	var sourceMsgs int
+	if err := a.db.QueryRow(`SELECT count(*) FROM tmx_archive.session_messages WHERE session_id=$1`, ref).Scan(&sourceMsgs); err != nil || sourceMsgs != 5 {
+		t.Fatalf("archive source not preserved: %d messages, err=%v", sourceMsgs, err)
 	}
 
 	// The counter is live: a session under the cap is prefetched once and extracted.
