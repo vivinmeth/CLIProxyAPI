@@ -64,6 +64,23 @@ working:
   replay and resets its count under the worker lock. A restart resets all counts. Separate
   durable counts would need journal schema or other DB bookkeeping.
   The session transaction shape is unchanged (per-chunk resume is FLT-1202).
+  Parking (FLT-1279): before any maintenance unit runs, each selected imported session whose
+  pending work (messages after the prefix analytics holds unchanged, by digest) is over
+  `TMX_ANALYTICS_SESSION_PARK_MESSAGES` (default `10000`, accepts 1..10,000,000, read once per
+  worker) gets a `failed` row with error `parked:size`, and its journal rows are acknowledged:
+  no prefetch, no extraction, no attempt used. Only sessions whose total message count is over
+  the cap pay for the exact prefix. A session with a parked row is acknowledged again without a
+  new one; the full backfill leaves parked rows alone. Only `POST /tmx/analytics/unpark`
+  (`ref=` repeatable, else all parked) brings one back: it queues it and lets its next unit
+  skip the size check once (in memory: a restart first parks it again). Parked rows stay until
+  the session extracts, when the usual cleanup removes them. A failed size check parks nothing.
+  Stalls (FLT-1279, ruling 930): a unit whose ref used its whole budget before, and the rest
+  of a class once one of its units uses its whole budget in the pass, run in a slow lane after
+  every fresh unit of every class, while the shared `30m` budget lasts. `/tmx/analytics/status`
+  adds `journal_backlog_by_kind`, `parked_sessions` (distinct parked refs; -1 if unreadable),
+  `sessions_parked` (since boot), `session_park_messages` and `stalled_classes` (`kind`,
+  `since`, `stalled_secs`, `held_units` of its last pass, `journal_entries`, `updated`), listing
+  a class while it holds journal entries; a pass that runs its units without a stall clears it.
   `TMX_ANALYTICS_RAW_INTERVAL` defaults to `30s` (positive Go duration, at most `30m`;
   invalid values use the default, read once per worker). After that interval since a raw
   turn finished, the next maintenance-unit boundary runs a raw turn before more maintenance.
