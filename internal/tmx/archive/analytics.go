@@ -823,6 +823,14 @@ func (e *parkedSizeError) Error() string {
 	return fmt.Sprintf("session has %d pending messages, over the park cap of %d", e.pending, e.cap)
 }
 
+// sizeUnjudgedError is any error before a session's size verdict: loading its message set, or
+// reading the stored count or the exact prefix (FLT-1279). The worker defers such a unit as its
+// own outcome: no attempt, no extraction deadline allowance, no prefetch and no failed row.
+type sizeUnjudgedError struct{ err error }
+
+func (e *sizeUnjudgedError) Error() string { return "session size not judged" }
+func (e *sizeUnjudgedError) Unwrap() error { return e.err }
+
 // importedSet is one imported session's message set, read once: its size is checked, its
 // manifests prefetched and its messages written from the same rows.
 type importedSet struct {
@@ -830,12 +838,39 @@ type importedSet struct {
 	model string
 }
 
+// loadJudged reads one imported session's message set and judges its size on that set. capFor
+// is the cap decision, made only once the set has loaded: it returns the session's cap, 0 for
+// none (the worker consumes an unpark's one exemption there). With capFor nil no cap applies.
+// It fails with *parkedSizeError over the cap, and with *sizeUnjudgedError for any error before
+// the verdict; nothing is prefetched either way.
+func (an *analytics) loadJudged(ctx context.Context, id string, capFor func(string) int) (importedSet, error) {
+	msgs, model, err := an.importedMessages(ctx, id)
+	if err != nil {
+		if capFor != nil {
+			return importedSet{}, &sizeUnjudgedError{err}
+		}
+		return importedSet{}, err
+	}
+	if capFor != nil {
+		if parkCap := capFor(id); parkCap > 0 {
+			if err = an.checkPending(ctx, id, msgs, parkCap); err != nil {
+				var oversized *parkedSizeError
+				if !errors.As(err, &oversized) {
+					err = &sizeUnjudgedError{err}
+				}
+				return importedSet{}, err
+			}
+		}
+	}
+	return importedSet{msgs: msgs, model: model}, nil
+}
+
 // extractImportedBatch extracts imported sessions, warming the read cache per chunk of sessions
-// so blobs come out of R2 a pack span at a time. Each session's message rows are read once:
-// with parkCap > 0, a session whose pending work on that set is over parkCap fails with a
-// *parkedSizeError before anything of it is prefetched; the set that passes is the one
-// prefetched and written. Returns the sessions that failed.
-func (an *analytics) extractImportedBatch(ctx context.Context, ids []string, parkCap int) map[string]error {
+// so blobs come out of R2 a pack span at a time. Each session's message rows are read once and
+// judged on that set (loadJudged, with capFor): a session over its cap or not judged fails
+// before anything of it is prefetched; the set that passes is the one prefetched and written.
+// Returns the sessions that failed.
+func (an *analytics) extractImportedBatch(ctx context.Context, ids []string, capFor func(string) int) map[string]error {
 	failed := map[string]error{}
 	for start := 0; start < len(ids); {
 		var manifests []string
@@ -844,16 +879,13 @@ func (an *analytics) extractImportedBatch(ctx context.Context, ids []string, par
 		for end < len(ids) && (end == start || len(manifests) < prefetchChunkMsgs) {
 			id := ids[end]
 			end++
-			msgs, model, err := an.importedMessages(ctx, id)
-			if err == nil && parkCap > 0 {
-				err = an.checkPending(ctx, id, msgs, parkCap)
-			}
+			set, err := an.loadJudged(ctx, id, capFor)
 			if err != nil {
 				failed[id] = err
 				continue
 			}
-			loaded[id] = importedSet{msgs: msgs, model: model}
-			for _, m := range msgs {
+			loaded[id] = set
+			for _, m := range set.msgs {
 				manifests = append(manifests, m.blob)
 			}
 		}
@@ -861,7 +893,7 @@ func (an *analytics) extractImportedBatch(ctx context.Context, ids []string, par
 			start = end
 			continue
 		}
-		// Owned tests count prefetches here; parked sessions never reach it.
+		// Owned tests count prefetches here; parked and unjudged sessions never reach it.
 		if err := an.boundary(ctx, "prefetch_session"); err != nil {
 			for id := range loaded {
 				failed[id] = err
@@ -1364,8 +1396,10 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 		return nil, fmt.Errorf("requests: %w", err)
 	}
 	if len(replayedFailed) > 0 {
-		_, _ = an.db.ExecContext(ctx, `DELETE FROM failed WHERE journal_id = ANY($1::bigint[])`,
-			"{"+strings.Join(replayedFailed, ",")+"}")
+		// A row the worker turned parked since the scan above (the same journal id, upserted) is
+		// no longer a failure to replay: it stays, as every parked record does.
+		_, _ = an.db.ExecContext(ctx, `DELETE FROM failed WHERE journal_id = ANY($1::bigint[]) AND error <> $2`,
+			"{"+strings.Join(replayedFailed, ",")+"}", parkedError)
 	}
 	an.poke()
 	return res, nil

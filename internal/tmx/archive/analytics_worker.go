@@ -80,9 +80,14 @@ type workerState struct {
 	phaseAt                                                                atomic.Int64
 	// parked counts sessions this process parked (new parked records), since boot.
 	parked atomic.Int64
-	// unparked holds session refs an explicit unpark queued: their next units skip the size
-	// check once. step's mutex owns it; it resets on restart, when they park again.
+	// unparked holds session refs an explicit unpark queued: the next unit of each that reaches
+	// the cap decision skips the cap once, and uses the exemption up there, whatever follows.
+	// step's mutex owns it; it resets on restart, when they park again.
 	unparked map[string]bool
+	// sizeStalls counts, per session ref, size checks that used the unit's whole budget
+	// (FLT-1279). Like deadlineDeferrals it puts the ref with the known stallers on the extended
+	// budget, but it never exhausts and never ends a unit. step's mutex owns it.
+	sizeStalls map[journalRef]int
 	// stalls is each maintenance class whose last pass with units hit a unit's own deadline.
 	stallMu sync.Mutex
 	stalls  map[string]classStall
@@ -99,8 +104,7 @@ func (an *analytics) limits() workerLimits {
 }
 
 func (an *analytics) unitBudget(u *journalUnit) time.Duration {
-	e := u.entries[0]
-	if an.worker.deadlineDeferrals[journalRef{e.kind, e.ref}] > 0 {
+	if an.stalledBefore(u) {
 		return an.limits().extended
 	}
 	return an.limits().expensive
@@ -130,6 +134,7 @@ func (an *analytics) queueReplayLocked(ctx context.Context, refs [][2]string) er
 			return err
 		}
 		delete(an.worker.deadlineDeferrals, journalRef{ref[0], ref[1]})
+		delete(an.worker.sizeStalls, journalRef{ref[0], ref[1]})
 	}
 	return nil
 }
@@ -219,6 +224,10 @@ const (
 	// workParked: an oversized session, recorded as a parked failed row (or already parked) and
 	// acknowledged without extraction. It consumes no attempt and never clears failed rows.
 	workParked
+	// workUnjudged: a session whose size couldn't be judged (any error before the verdict). It
+	// defers like a deadline deferral (not_before moves by deferFor) but uses no attempt and no
+	// extraction deadline allowance, is never prefetched and never writes a failed row.
+	workUnjudged
 )
 
 // A unit owns exactly these selected entries, even if a newer same-ref row arrives during work.
@@ -442,7 +451,23 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 	for _, kind := range expensiveKinds {
 		limited = limited || e.kind == kind && kind != "requests_truncate"
 	}
+	// capFor is a session's cap decision, made once its message set has loaded (FLT-1279): an
+	// unpark's one exemption is used up there, before any prefetch, whatever follows.
+	capFor := func(ref string) int {
+		if an.worker.unparked[ref] {
+			delete(an.worker.unparked, ref)
+			return 0
+		}
+		return an.limits().parkMessages
+	}
 	if limited && an.worker.deadlineDeferrals[key] >= an.limits().deadlineDeferrals {
+		// A session over its cap parks, and one whose size can't be judged defers, before the
+		// terminal record: an exhausted extraction allowance never decides a size (FLT-1279).
+		if e.kind == "session" {
+			if _, err := an.loadJudged(ctx, e.ref, capFor); an.sizeVerdict(ctx, u, err) {
+				return
+			}
+		}
 		// A failed finalize must retry the terminal record, never the expensive write.
 		u.outcome, u.err, u.deadlineExhausted = workFailed, context.DeadlineExceeded, true
 		return
@@ -471,13 +496,8 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 		case "requests_truncate":
 			_, err = an.reconcileAllRequests(ctx)
 		case "session":
-			// The cap holds on the message set extraction reads (FLT-1279); an unparked ref
-			// skips it once.
-			parkCap := an.limits().parkMessages
-			if an.worker.unparked[e.ref] {
-				parkCap = 0
-			}
-			err = an.extractImportedBatch(ctx, refs, parkCap)[e.ref]
+			// The cap holds on the message set extraction reads (FLT-1279).
+			err = an.extractImportedBatch(ctx, refs, capFor)[e.ref]
 		case "proxy":
 			err = an.extractProxy(ctx, e.ref)
 		case "thread":
@@ -495,11 +515,7 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 		}
 	}
 	u.err = err
-	var oversized *parkedSizeError
-	if errors.As(err, &oversized) {
-		// Over the cap on the set it was about to prefetch: parked, nothing of it prefetched.
-		u.outcome, u.parkRecord, u.err = workParked, true, nil
-		log.WithFields(log.Fields{"kind": "session", "ref": e.ref, "pending": oversized.pending, "cap": oversized.cap}).Warn("tmx analytics: parked an oversized session")
+	if an.sizeVerdict(ctx, u, err) {
 		return
 	}
 	// Only a definite error becomes workFailed, the one outcome that consumes an attempt and,
@@ -870,10 +886,46 @@ func (an *analytics) step() (bool, error) {
 // maintenanceKinds is the serial maintenance order after the reconcile.
 var maintenanceKinds = []string{"thread", "commit", "prompt", "attachment", "pull_request", "session", "proxy"}
 
-// stalledBefore reports a unit whose ref used its whole budget in an earlier pass.
+// stalledBefore reports a unit whose ref used its whole budget in an earlier pass, in its
+// extraction or in its size check.
 func (an *analytics) stalledBefore(u *journalUnit) bool {
+	key := journalRef{u.entries[0].kind, u.entries[0].ref}
+	return an.worker.deadlineDeferrals[key] > 0 || an.worker.sizeStalls[key] > 0
+}
+
+// sizeVerdict settles a session unit its size check ended (FLT-1279) and reports whether err
+// was one: over the cap it parks; not judged (any error before the verdict) it defers as
+// workUnjudged, with no attempt and no extraction deadline allowance used. A size check that
+// used the unit's whole own budget still stalls the unit and its class (ownDeadline), and
+// counts in sizeStalls, so the ref runs with the known stallers on the extended budget.
+func (an *analytics) sizeVerdict(ctx context.Context, u *journalUnit, err error) bool {
 	e := u.entries[0]
-	return an.worker.deadlineDeferrals[journalRef{e.kind, e.ref}] > 0
+	var oversized *parkedSizeError
+	var unjudged *sizeUnjudgedError
+	switch {
+	case errors.As(err, &oversized):
+		// Over the cap on the set it was about to prefetch: parked, nothing of it prefetched.
+		u.outcome, u.parkRecord, u.err = workParked, true, nil
+		log.WithFields(log.Fields{"kind": "session", "ref": e.ref, "pending": oversized.pending, "cap": oversized.cap}).Warn("tmx analytics: parked an oversized session")
+	case errors.As(err, &unjudged):
+		u.outcome, u.err = workUnjudged, err
+		parent := u.parent
+		if parent == nil {
+			parent = an.ctx
+		}
+		if ctx.Err() == context.DeadlineExceeded && (parent == nil || parent.Err() == nil) &&
+			!an.worker.stopping.Load() && (an.ctx == nil || an.ctx.Err() == nil) {
+			if an.worker.sizeStalls == nil {
+				an.worker.sizeStalls = make(map[journalRef]int)
+			}
+			an.worker.sizeStalls[journalRef{e.kind, e.ref}]++
+			u.ownDeadline = true
+		}
+		log.WithFields(log.Fields{"kind": "session", "ref": e.ref, "error": safeWorkerError("size_check", unjudged.err).Error()}).Warn("tmx analytics: session size not judged, deferring it")
+	default:
+		return false
+	}
+	return true
 }
 
 // classStall is one maintenance class's stall, kept for /tmx/analytics/status.
@@ -989,7 +1041,7 @@ func (an *analytics) parkOversized(units []*journalUnit) (settled, rest []*journ
 		case isParked[ref]:
 			u.outcome, u.parkRecord = workParked, false
 		case !sized:
-			u.outcome = workDeferred
+			u.outcome = workUnjudged
 		case total[ref]-stored[ref] > l.parkMessages:
 			u.outcome, u.parkRecord = workParked, true
 			log.WithFields(log.Fields{"kind": "session", "ref": ref, "pending_at_least": total[ref] - stored[ref], "cap": l.parkMessages}).Warn("tmx analytics: parked an oversized session")
@@ -1029,10 +1081,13 @@ type UnparkResult struct {
 }
 
 // AnalyticsUnpark is the explicit replay of parked sessions (POST /tmx/analytics/unpark): it
-// queues each parked session again (all of them, or only refs) and lets its next unit skip the
-// size check once. Parked records stay until the session extracts, when the usual cleanup
-// removes them; a unit that fails or dead-letters leaves them, so the session stays parked. The
-// skip lives in memory: after a restart before the unit runs, the session parks again.
+// queues each parked session again (all of them, or only refs) and lets the next unit of each
+// that reaches the cap decision skip the cap once. The exemption is used up at that decision,
+// before any prefetch, whatever follows (a deferral, a failure, an unknown commit or a failed
+// acknowledgment); a unit that never reaches the decision keeps it. Parked records stay until
+// the session extracts, when the usual cleanup removes them; until then a later unit parks it
+// again without a new record. The exemption lives in memory: after a restart before the unit
+// reaches the decision, the session parks again.
 func (a *Archive) AnalyticsUnpark(ctx context.Context, refs []string) (*UnparkResult, error) {
 	an := a.analyticsDB()
 	if an == nil {
@@ -1167,14 +1222,15 @@ func (an *analytics) finalizeWork(ctx context.Context, units []*journalUnit) err
 					clearRefs = append(clearRefs, e.ref)
 				}
 			case workParked:
-				if u.parkRecord {
+				// One parked record per unit, on its first entry, however many rows it holds.
+				if u.parkRecord && e.id == u.entries[0].id {
 					failedIDs = append(failedIDs, id)
 					failedKinds = append(failedKinds, e.kind)
 					failedRefs = append(failedRefs, e.ref)
 					failedErrors = append(failedErrors, parkedError)
 				}
 				done = append(done, id)
-			case workDeferred, workUnknownCommit:
+			case workDeferred, workUnknownCommit, workUnjudged:
 				deferred = append(deferred, id)
 				if u.outcome == workUnknownCommit {
 					unknownIDs = append(unknownIDs, id)
@@ -1300,18 +1356,14 @@ func (an *analytics) finalizeWork(ctx context.Context, units []*journalUnit) err
 	an.worker.deferred.Add(deferredCount)
 	an.worker.unknown.Add(unknownCount)
 	for _, u := range units {
-		e0 := u.entries[0]
 		if u.outcome == workCompleted || u.outcome == workParked {
 			for _, e := range u.entries {
 				delete(an.worker.deadlineDeferrals, journalRef{e.kind, e.ref})
+				delete(an.worker.sizeStalls, journalRef{e.kind, e.ref})
 			}
 		}
 		if u.outcome == workParked && u.parkRecord {
 			an.worker.parked.Add(1)
-		}
-		// An unpark's one skip of the size check ends with the unit's terminal outcome.
-		if e0.kind == "session" && (u.outcome == workCompleted || u.outcome == workFailed && (u.deadlineExhausted || e0.attempts+1 >= maxAttempts)) {
-			delete(an.worker.unparked, e0.ref)
 		}
 		if u.outcome == workCompleted && u.entries[0].kind == "proxy" {
 			an.extracted.Add(1)

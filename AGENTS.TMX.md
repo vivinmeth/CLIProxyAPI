@@ -73,15 +73,25 @@ working:
   reads the session's message rows once, checks the cap on that set (the exact prefix, every
   stored digest, only when the total is over the cap) inside the unit's own budget, and
   prefetches and writes that same set, so messages ingested after the first check can't slip
-  past it. An exact read that times out is the unit's own deadline deferral: that ref runs with
-  the known stallers next pass, and no other unit's read waits on it. A session with a parked
-  row is acknowledged again without a new one; the full backfill leaves parked rows alone. Only
-  `POST /tmx/analytics/unpark` (`ref=` repeatable, else all parked) brings one back: it queues
-  it and lets its next unit skip both checks once (in memory: a restart first parks it again).
-  Parked rows stay until the session extracts, when the usual cleanup removes them. A failed or
-  timed-out cheap check (`15s` per pass) never lets a unit run unjudged: a ref known to be
-  parked stays parked and is acknowledged, and every other unit it couldn't judge defers
-  (`not_before` moves on, no attempt used).
+  past it. The size is judged even after a ref used up its extraction deadline allowance,
+  before that terminal `work:timeout`: over the cap it parks instead. Size judgment never ends
+  a session: any error before the verdict (loading the set, the stored count, the exact
+  prefix; a timeout, a server error or a lost connection alike) defers the unit as its own
+  outcome (`not_before` moves on), with no attempt and no deadline allowance used, no prefetch
+  and no failed row. A size read that uses the unit's whole budget still stalls the unit and its
+  class: the ref runs with the known stallers on the extended budget next pass, counted apart
+  from the extraction deadline allowance, so it never dead-letters for it, and no other unit's
+  read waits on it. A session with a parked row is acknowledged again with no new one; a
+  parking unit writes one record, however many journal rows it holds. The full backfill leaves
+  parked rows alone, a row the worker parks during it included. Only `POST
+  /tmx/analytics/unpark` (`ref=` repeatable, else all parked) brings one back: it queues it and
+  grants one exemption from the cap, used up at the next cap decision (once the unit's message
+  set has loaded, before any prefetch) whatever follows: a deferral, a failure, an unknown
+  commit or a failed acknowledgment. A unit that never reaches the decision keeps it; it is
+  never given back, and a restart drops it (in memory), so the session parks again. Parked rows
+  stay until the session extracts, when the usual cleanup removes them. A failed or timed-out
+  cheap check (`15s` per pass) never lets a unit run unjudged: a ref known to be parked stays
+  parked and is acknowledged, and every other unit it couldn't judge defers the same way.
   Stalls (FLT-1279, ruling 930): maintenance units run in three tiers, each in class and
   selection order, while the shared `30m` budget lasts: fresh units of classes that haven't
   stalled in the pass; then fresh units of a class that stalled in the pass (one of its units

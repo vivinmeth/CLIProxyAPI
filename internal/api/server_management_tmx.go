@@ -491,8 +491,9 @@ func tmxAnalyticsBackfill(c *gin.Context, a *archive.Archive) {
 }
 
 // tmxAnalyticsUnpark: POST /tmx/analytics/unpark — queue parked (oversized) sessions for one
-// more extraction that skips the size check: every parked session, or only those named by
-// ref= (repeatable). Their parked records stay until an extraction succeeds; nothing is deleted.
+// more attempt exempt from the size cap: every parked session, or only those named by ref=
+// (repeatable). The exemption is used up at the attempt's cap decision, whatever follows. Their
+// parked records stay until an extraction succeeds; nothing is deleted.
 func tmxAnalyticsUnpark(c *gin.Context, a *archive.Archive) {
 	refs := c.QueryArray("ref")
 	if len(refs) == 0 {
