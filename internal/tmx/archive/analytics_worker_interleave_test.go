@@ -192,6 +192,9 @@ func newInterleaveFixture(t *testing.T) *interleaveFixture {
 			case strings.HasPrefix(q, "SELECT session_id, count(*) FROM "+schema+".session_messages"),
 				strings.HasPrefix(q, "SELECT id, CASE WHEN version"):
 				r.cols = []string{"id", "n"}
+			case strings.HasPrefix(q, "SELECT external_id, seq, parent_id, ts, role, model, message, usage,"):
+				// A session's message set: none, within any cap.
+				r.cols = []string{"external_id", "seq", "parent_id", "ts", "role", "model", "message", "usage", "metadata"}
 			default:
 				return nil, fmt.Errorf("unexpected fixture query: %s", q)
 			}

@@ -55,7 +55,15 @@ func TestWorkerFailedRefStaysCappedUntilBackfillReplay(t *testing.T) {
 			writes, replays := 0, 0
 			replayError := errors.New("synthetic enqueue failure")
 			failReplay := false
-			db := sql.OpenDB(workerReplayConnector{exec: func(query string, args []driver.NamedValue) (driver.Result, error) {
+			// Queries serve only the size judgment an exhausted session gets before its terminal
+			// record (FLT-1279): an empty message set, within the cap.
+			sizeQuery := func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.HasPrefix(q, "SELECT external_id, seq, parent_id, ts, role, model, message, usage,") {
+					return &interleaveRows{cols: []string{"external_id", "seq", "parent_id", "ts", "role", "model", "message", "usage", "metadata"}}, nil
+				}
+				return nil, errors.New("unexpected fixture query: " + q)
+			}
+			db := sql.OpenDB(interleaveConnector{query: sizeQuery, workerReplayConnector: workerReplayConnector{exec: func(query string, args []driver.NamedValue) (driver.Result, error) {
 				if strings.HasPrefix(query, "INSERT INTO "+journalTable+" ") {
 					if an.mu.TryLock() {
 						an.mu.Unlock()
@@ -73,7 +81,7 @@ func TestWorkerFailedRefStaysCappedUntilBackfillReplay(t *testing.T) {
 					replays++
 				}
 				return driver.RowsAffected(1), nil
-			}})
+			}}})
 			t.Cleanup(func() { _ = db.Close() })
 			an.db, an.a = db, &Archive{db: db}
 			an.worker.hook = func(_ context.Context, stage string) error {
