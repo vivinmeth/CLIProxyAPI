@@ -32,7 +32,7 @@ type workerLimits struct {
 	// parkMessages is the most pending messages (those after the unchanged prefix) an imported
 	// session may need before the worker parks it instead of extracting it (FLT-1279).
 	parkMessages int
-	// sizeCheck bounds the whole size check of one pass's session units (parkOversized).
+	// sizeCheck bounds the cheap size check of one pass's session units (parkOversized).
 	sizeCheck time.Duration
 }
 
@@ -471,7 +471,13 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 		case "requests_truncate":
 			_, err = an.reconcileAllRequests(ctx)
 		case "session":
-			err = an.extractImportedBatch(ctx, refs)[e.ref]
+			// The cap holds on the message set extraction reads (FLT-1279); an unparked ref
+			// skips it once.
+			parkCap := an.limits().parkMessages
+			if an.worker.unparked[e.ref] {
+				parkCap = 0
+			}
+			err = an.extractImportedBatch(ctx, refs, parkCap)[e.ref]
 		case "proxy":
 			err = an.extractProxy(ctx, e.ref)
 		case "thread":
@@ -489,6 +495,13 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 		}
 	}
 	u.err = err
+	var oversized *parkedSizeError
+	if errors.As(err, &oversized) {
+		// Over the cap on the set it was about to prefetch: parked, nothing of it prefetched.
+		u.outcome, u.parkRecord, u.err = workParked, true, nil
+		log.WithFields(log.Fields{"kind": "session", "ref": e.ref, "pending": oversized.pending, "cap": oversized.cap}).Warn("tmx analytics: parked an oversized session")
+		return
+	}
 	// Only a definite error becomes workFailed, the one outcome that consumes an attempt and,
 	// at the ceiling, dead-letters and acknowledges. Exhausted own deadlines also take that
 	// terminal path below. Definite errors include a COMMIT the server rejected
@@ -910,14 +923,16 @@ func (an *analytics) recordStalls(classes map[string][]*journalUnit, stalled map
 	}
 }
 
-// parkOversized gives each of a pass's session units a size verdict before any of them runs.
-// A session is parked when its pending work, the messages after the prefix analytics already
-// holds unchanged, is over parkMessages; one with a parked record already is acknowledged
-// again without a new one, so a parked session comes back only through an explicit unpark. A
-// unit the check can't judge (a failed or timed-out query) defers like a budget deferral, with
-// no attempt used, so it is never extracted unchecked; a ref known to be parked stays parked
-// whatever else fails. Parked and deferred units come back as settled, to finalize at once; the
-// rest run. It reads only primary and analytics rows, never a blob.
+// parkOversized is the cheap first size check of a pass's session units, before any of them
+// runs. One with a parked record already is acknowledged again without a new one, so a parked
+// session comes back only through an explicit unpark. One whose total messages exceed its
+// stored copy by more than parkMessages is parked: its pending work, the messages after the
+// prefix analytics holds unchanged, is at least that. A unit the check can't judge (a failed or
+// timed-out query) defers like a budget deferral, with no attempt used; a ref known to be
+// parked stays parked whatever else fails. Parked and deferred units come back as settled, to
+// finalize at once; the rest run, and extraction holds the cap on the exact message set it is
+// about to prefetch (checkPending), inside each unit's own budget, so no unit's exact-prefix
+// read can spend another's. It reads only counts and parked refs, never a message row or blob.
 func (an *analytics) parkOversized(units []*journalUnit) (settled, rest []*journalUnit) {
 	if len(units) == 0 {
 		return nil, units
@@ -950,11 +965,9 @@ func (an *analytics) parkOversized(units []*journalUnit) (settled, rest []*journ
 			isParked[ref] = true
 		}
 	}
-	// Total messages bound pending work from above, so only sessions over the cap need more
-	// checks; the exact prefix reads every message row's digest. The stored copy bounds pending
-	// work from below: the unchanged prefix is never longer than it, so a session whose total
-	// exceeds its stored messages by more than the cap is parked without reading its rows (one
-	// never extracted, or extracted by an older version, stores 0).
+	// The stored copy bounds pending work from below: the unchanged prefix is never longer than
+	// it, so a session whose total exceeds its stored messages by more than the cap is parked
+	// without reading its rows (one never extracted, or extracted by an older version, stores 0).
 	sized := false
 	var total, stored map[string]int
 	if isParked != nil {
@@ -980,16 +993,6 @@ func (an *analytics) parkOversized(units []*journalUnit) (settled, rest []*journ
 		case total[ref]-stored[ref] > l.parkMessages:
 			u.outcome, u.parkRecord = workParked, true
 			log.WithFields(log.Fields{"kind": "session", "ref": ref, "pending_at_least": total[ref] - stored[ref], "cap": l.parkMessages}).Warn("tmx analytics: parked an oversized session")
-		case total[ref] > l.parkMessages:
-			pending, errP := an.pendingImported(ctx, ref)
-			switch {
-			case errP != nil:
-				u.outcome = workDeferred
-				log.WithFields(log.Fields{"ref": ref, "error": safeWorkerError("size_check", errP).Error()}).Warn("tmx analytics: session size check failed, deferring it")
-			case pending > l.parkMessages:
-				u.outcome, u.parkRecord = workParked, true
-				log.WithFields(log.Fields{"kind": "session", "ref": ref, "pending": pending, "cap": l.parkMessages}).Warn("tmx analytics: parked an oversized session")
-			}
 		}
 		if u.outcome == workUnstarted {
 			rest = append(rest, u)
@@ -1017,20 +1020,6 @@ func countByID(ctx context.Context, db *sql.DB, query string, args ...any) (map[
 		out[id] = n
 	}
 	return out, closeRows(rows)
-}
-
-// pendingImported counts an imported session's messages after the prefix analytics already
-// holds unchanged: the messages writeSession would produce, each needing its blobs.
-func (an *analytics) pendingImported(ctx context.Context, id string) (int, error) {
-	msgs, _, err := an.importedMessages(ctx, id)
-	if err != nil {
-		return 0, err
-	}
-	first, err := an.unchangedPrefix(ctx, id, msgs)
-	if err != nil {
-		return 0, err
-	}
-	return len(msgs) - first, nil
 }
 
 // UnparkResult reports what an unpark queued.

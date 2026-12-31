@@ -64,20 +64,24 @@ working:
   replay and resets its count under the worker lock. A restart resets all counts. Separate
   durable counts would need journal schema or other DB bookkeeping.
   The session transaction shape is unchanged (per-chunk resume is FLT-1202).
-  Parking (FLT-1279): before any maintenance unit runs, each selected imported session whose
-  pending work (messages after the prefix analytics holds unchanged, by digest) is over
-  `TMX_ANALYTICS_SESSION_PARK_MESSAGES` (default `10000`, accepts 1..10,000,000, read once per
-  worker) gets a `failed` row with error `parked:size`, and its journal rows are acknowledged:
-  no prefetch, no extraction, no attempt used. A session over the cap by total minus stored
-  messages parks at once; only one over it by total alone pays for the exact prefix (every
-  message row's digest). A session with a parked row is acknowledged again without a
-  new one; the full backfill leaves parked rows alone. Only `POST /tmx/analytics/unpark`
-  (`ref=` repeatable, else all parked) brings one back: it queues it and lets its next unit
-  skip the size check once (in memory: a restart first parks it again). Parked rows stay until
-  the session extracts, when the usual cleanup removes them. A failed or timed-out size check
-  (`15s` for one pass's checks) never lets a unit run unjudged: a ref known to be parked stays
-  parked and is acknowledged, and every other unit it couldn't judge defers (`not_before` moves
-  on, no attempt used).
+  Parking (FLT-1279): an imported session whose pending work (messages after the prefix
+  analytics holds unchanged, by digest) is over `TMX_ANALYTICS_SESSION_PARK_MESSAGES` (default
+  `10000`, accepts 1..10,000,000, read once per worker) gets a `failed` row with error
+  `parked:size`, and its journal rows are acknowledged: no prefetch, no extraction, no attempt
+  used. Two checks hold the cap. First, before any maintenance unit runs, a cheap check from
+  counts alone parks a session over the cap by total minus stored messages. Then extraction
+  reads the session's message rows once, checks the cap on that set (the exact prefix, every
+  stored digest, only when the total is over the cap) inside the unit's own budget, and
+  prefetches and writes that same set, so messages ingested after the first check can't slip
+  past it. An exact read that times out is the unit's own deadline deferral: that ref runs with
+  the known stallers next pass, and no other unit's read waits on it. A session with a parked
+  row is acknowledged again without a new one; the full backfill leaves parked rows alone. Only
+  `POST /tmx/analytics/unpark` (`ref=` repeatable, else all parked) brings one back: it queues
+  it and lets its next unit skip both checks once (in memory: a restart first parks it again).
+  Parked rows stay until the session extracts, when the usual cleanup removes them. A failed or
+  timed-out cheap check (`15s` per pass) never lets a unit run unjudged: a ref known to be
+  parked stays parked and is acknowledged, and every other unit it couldn't judge defers
+  (`not_before` moves on, no attempt used).
   Stalls (FLT-1279, ruling 930): maintenance units run in three tiers, each in class and
   selection order, while the shared `30m` budget lasts: fresh units of classes that haven't
   stalled in the pass; then fresh units of a class that stalled in the pass (one of its units

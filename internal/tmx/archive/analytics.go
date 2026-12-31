@@ -815,37 +815,67 @@ func (an *analytics) deleteSession(ctx context.Context, id string) error {
 	return err
 }
 
+// parkedSizeError reports a session whose pending work is over the park cap (FLT-1279): the
+// worker parks it instead of extracting it.
+type parkedSizeError struct{ pending, cap int }
+
+func (e *parkedSizeError) Error() string {
+	return fmt.Sprintf("session has %d pending messages, over the park cap of %d", e.pending, e.cap)
+}
+
+// importedSet is one imported session's message set, read once: its size is checked, its
+// manifests prefetched and its messages written from the same rows.
+type importedSet struct {
+	msgs  []msgRow
+	model string
+}
+
 // extractImportedBatch extracts imported sessions, warming the read cache per chunk of sessions
-// so blobs come out of R2 a pack span at a time. Returns the sessions that failed.
-func (an *analytics) extractImportedBatch(ctx context.Context, ids []string) map[string]error {
+// so blobs come out of R2 a pack span at a time. Each session's message rows are read once:
+// with parkCap > 0, a session whose pending work on that set is over parkCap fails with a
+// *parkedSizeError before anything of it is prefetched; the set that passes is the one
+// prefetched and written. Returns the sessions that failed.
+func (an *analytics) extractImportedBatch(ctx context.Context, ids []string, parkCap int) map[string]error {
 	failed := map[string]error{}
 	for start := 0; start < len(ids); {
 		var manifests []string
+		loaded := map[string]importedSet{}
 		end := start
 		for end < len(ids) && (end == start || len(manifests) < prefetchChunkMsgs) {
-			hs, err := an.messageHashes(ctx, ids[end])
-			if err != nil {
-				failed[ids[end]] = err
-			}
-			manifests = append(manifests, hs...)
+			id := ids[end]
 			end++
+			msgs, model, err := an.importedMessages(ctx, id)
+			if err == nil && parkCap > 0 {
+				err = an.checkPending(ctx, id, msgs, parkCap)
+			}
+			if err != nil {
+				failed[id] = err
+				continue
+			}
+			loaded[id] = importedSet{msgs: msgs, model: model}
+			for _, m := range msgs {
+				manifests = append(manifests, m.blob)
+			}
 		}
-		// Owned tests count prefetches here; parked sessions (parkOversized) never reach it.
+		if len(loaded) == 0 {
+			start = end
+			continue
+		}
+		// Owned tests count prefetches here; parked sessions never reach it.
 		if err := an.boundary(ctx, "prefetch_session"); err != nil {
-			for _, id := range ids[start:end] {
-				if failed[id] == nil {
-					failed[id] = err
-				}
+			for id := range loaded {
+				failed[id] = err
 			}
 			start = end
 			continue
 		}
 		an.a.prefetchBodiesOpt(ctx, manifests, false)
 		for _, id := range ids[start:end] {
-			if failed[id] != nil {
+			set, ok := loaded[id]
+			if !ok {
 				continue
 			}
-			if err := an.extractImported(ctx, id); err != nil {
+			if err := an.extractImported(ctx, id, set); err != nil {
 				failed[id] = err
 			} else {
 				an.extracted.Add(1)
@@ -856,24 +886,37 @@ func (an *analytics) extractImportedBatch(ctx context.Context, ids []string) map
 	return failed
 }
 
-func (an *analytics) messageHashes(ctx context.Context, id string) ([]string, error) {
-	rows, err := an.a.db.QueryContext(ctx, `SELECT message FROM `+schema+`.session_messages WHERE session_id = $1`, id)
-	if err != nil {
-		return nil, err
+// checkPending fails with a *parkedSizeError when msgs, an imported session's current message
+// set, holds more than parkCap messages after the prefix analytics holds unchanged. Total
+// messages bound pending work from above, so a set within the cap needs no read. The stored
+// copy bounds it from below (the unchanged prefix is never longer), so a set over the stored
+// count by more than the cap parks without reading digests; only the rest pays for the exact
+// prefix, the same read writeSession makes.
+func (an *analytics) checkPending(ctx context.Context, id string, msgs []msgRow, parkCap int) error {
+	if len(msgs) <= parkCap {
+		return nil
 	}
-	defer func() { _ = rows.Close() }()
-	var out []string
-	for rows.Next() {
-		var h string
-		if err = rows.Scan(&h); err != nil {
-			return nil, err
+	var stored int
+	err := an.db.QueryRowContext(ctx, `SELECT CASE WHEN version = $2 THEN messages ELSE 0 END FROM sessions
+		WHERE id = $1`, id, analyticsVersion).Scan(&stored)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	pending := len(msgs) - stored
+	if pending <= parkCap {
+		first, errP := an.unchangedPrefix(ctx, id, msgs)
+		if errP != nil {
+			return errP
 		}
-		out = append(out, h)
+		pending = len(msgs) - first
 	}
-	return out, rows.Err()
+	if pending > parkCap {
+		return &parkedSizeError{pending: pending, cap: parkCap}
+	}
+	return nil
 }
 
-func (an *analytics) extractImported(ctx context.Context, id string) error {
+func (an *analytics) extractImported(ctx context.Context, id string, set importedSet) error {
 	s := sessionRow{id: id, kind: "imported"}
 	var started, ended sql.NullTime
 	var via sql.NullBool
@@ -900,14 +943,10 @@ func (an *analytics) extractImported(ctx context.Context, id string) error {
 		s.viaProxy = &via.Bool
 	}
 	s.startedAt, s.endedAt = nullTimePtr(started), nullTimePtr(ended)
-	msgs, model, err := an.importedMessages(ctx, id)
-	if err != nil {
-		return err
+	if set.model != "" {
+		s.model = set.model
 	}
-	if model != "" {
-		s.model = model
-	}
-	if err = an.writeSession(ctx, s, msgs); err != nil {
+	if err = an.writeSession(ctx, s, set.msgs); err != nil {
 		return err
 	}
 	// Its proxied twin (same client session id) is shadowed by this transcript.
