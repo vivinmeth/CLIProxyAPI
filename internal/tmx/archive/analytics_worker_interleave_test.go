@@ -185,6 +185,16 @@ func newInterleaveFixture(t *testing.T) *interleaveFixture {
 				for _, id := range interleaveIDs(args[0].Value) {
 					r.data = append(r.data, []driver.Value{id})
 				}
+			// The session size check (FLT-1279): no parked records and no stored messages, so
+			// every fixture session is judged small and runs. A failed check would defer them.
+			case strings.HasPrefix(q, "SELECT DISTINCT ref FROM failed"):
+				r.cols = []string{"ref"}
+			case strings.HasPrefix(q, "SELECT session_id, count(*) FROM "+schema+".session_messages"),
+				strings.HasPrefix(q, "SELECT id, CASE WHEN version"):
+				r.cols = []string{"id", "n"}
+			case strings.HasPrefix(q, "SELECT external_id, seq, parent_id, ts, role, model, message, usage,"):
+				// A session's message set: none, within any cap.
+				r.cols = []string{"external_id", "seq", "parent_id", "ts", "role", "model", "message", "usage", "metadata"}
 			default:
 				return nil, fmt.Errorf("unexpected fixture query: %s", q)
 			}
@@ -249,7 +259,7 @@ func TestWorkerRawInterleavesSessionPass(t *testing.T) {
 	if !slices.Equal(f.acked, []int64{1, 100, 2, 3}) {
 		t.Fatalf("wrong selected-ID acknowledgments: %v", f.acked)
 	}
-	if len(f.an.worker.deadlineDeferrals) != 0 {
+	if f.an.worker.refCount() != 0 {
 		t.Fatal("ordinary maintenance errors changed deadline counts")
 	}
 	t.Log("3 serial session units; each new request INSERT and exact ack completed before the next unit, including a late lower ID and a newer same-ref ID")
@@ -290,8 +300,8 @@ func TestWorkerRawAfterLongUnitAndExpiredMaintenance(t *testing.T) {
 			if _, err := f.an.step(); err != nil {
 				t.Fatal(err)
 			}
-			if f.mirrored[1] != "synthetic" || !slices.Equal(f.acked, []int64{1}) || f.an.worker.deferred.Load() != 1 || len(f.an.worker.deadlineDeferrals) != 0 {
-				t.Fatalf("raw did not resume after the unit: inserts=%v ack=%v deferred=%d counts=%v", f.mirrored, f.acked, f.an.worker.deferred.Load(), f.an.worker.deadlineDeferrals)
+			if f.mirrored[1] != "synthetic" || !slices.Equal(f.acked, []int64{1}) || f.an.worker.deferred.Load() != 1 || f.an.worker.refCount() != 0 {
+				t.Fatalf("raw did not resume after the unit: inserts=%v ack=%v deferred=%d counts=%v", f.mirrored, f.acked, f.an.worker.deferred.Load(), f.an.worker.refCount())
 			}
 		})
 	}

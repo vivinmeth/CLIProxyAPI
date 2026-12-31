@@ -442,6 +442,7 @@ func registerTMXArchiveRoutes(v8 *gin.RouterGroup) {
 	an := v8.Group("/tmx/analytics")
 	an.GET("/status", tmxArchive(tmxAnalyticsStatus))
 	an.POST("/backfill", tmxArchive(tmxAnalyticsBackfill))
+	an.POST("/unpark", tmxArchive(tmxAnalyticsUnpark))
 	an.GET("/search", tmxArchive(tmxAnalyticsSearch))
 }
 
@@ -482,6 +483,29 @@ func tmxAnalyticsBackfill(c *gin.Context, a *archive.Archive) {
 		return
 	}
 	res, err := a.AnalyticsBackfillSince(c.Request.Context(), since)
+	if err != nil {
+		tmxAnalyticsError(c, err)
+		return
+	}
+	c.JSON(http.StatusAccepted, res)
+}
+
+// tmxAnalyticsUnpark: POST /tmx/analytics/unpark — queue parked (oversized) sessions for one
+// more attempt exempt from the size cap: every parked session, or only those named by ref=
+// (repeatable). The exemption is used up at the attempt's cap decision, whatever follows. Their
+// parked records stay until an extraction succeeds; nothing is deleted.
+func tmxAnalyticsUnpark(c *gin.Context, a *archive.Archive) {
+	refs := c.QueryArray("ref")
+	if len(refs) == 0 {
+		refs = c.PostFormArray("ref")
+	}
+	for _, ref := range refs {
+		if strings.TrimSpace(ref) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "ref must not be empty"})
+			return
+		}
+	}
+	res, err := a.AnalyticsUnpark(c.Request.Context(), refs)
 	if err != nil {
 		tmxAnalyticsError(c, err)
 		return

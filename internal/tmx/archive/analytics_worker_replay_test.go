@@ -55,13 +55,21 @@ func TestWorkerFailedRefStaysCappedUntilBackfillReplay(t *testing.T) {
 			writes, replays := 0, 0
 			replayError := errors.New("synthetic enqueue failure")
 			failReplay := false
-			db := sql.OpenDB(workerReplayConnector{exec: func(query string, args []driver.NamedValue) (driver.Result, error) {
+			// Queries serve only the size judgment an exhausted session gets before its terminal
+			// record (FLT-1279): an empty message set, within the cap.
+			sizeQuery := func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.HasPrefix(q, "SELECT external_id, seq, parent_id, ts, role, model, message, usage,") {
+					return &interleaveRows{cols: []string{"external_id", "seq", "parent_id", "ts", "role", "model", "message", "usage", "metadata"}}, nil
+				}
+				return nil, errors.New("unexpected fixture query: " + q)
+			}
+			db := sql.OpenDB(interleaveConnector{query: sizeQuery, workerReplayConnector: workerReplayConnector{exec: func(query string, args []driver.NamedValue) (driver.Result, error) {
 				if strings.HasPrefix(query, "INSERT INTO "+journalTable+" ") {
 					if an.mu.TryLock() {
 						an.mu.Unlock()
 						t.Fatal("Backfill replay did not hold the worker lock")
 					}
-					if an.worker.deadlineDeferrals[key] != l.deadlineDeferrals {
+					if an.worker.deadlinesOf(key) != l.deadlineDeferrals {
 						t.Fatal("Backfill cleared the cap before queuing its replay")
 					}
 					if len(args) != 2 || args[0].Value != kind || args[1].Value != key.ref {
@@ -73,7 +81,7 @@ func TestWorkerFailedRefStaysCappedUntilBackfillReplay(t *testing.T) {
 					replays++
 				}
 				return driver.RowsAffected(1), nil
-			}})
+			}}})
 			t.Cleanup(func() { _ = db.Close() })
 			an.db, an.a = db, &Archive{db: db}
 			an.worker.hook = func(_ context.Context, stage string) error {
@@ -104,24 +112,24 @@ func TestWorkerFailedRefStaysCappedUntilBackfillReplay(t *testing.T) {
 			if u.outcome != workFailed || !u.deadlineExhausted || writes != 2 {
 				t.Fatalf("new journal row restarted work: outcome=%d writes=%d", u.outcome, writes)
 			}
-			an.worker.deadlineDeferrals[other] = l.deadlineDeferrals
+			an.worker.setDeadlines(other, l.deadlineDeferrals)
 			failReplay = true
 			if err := an.replayJournal(context.Background(), [][2]string{{kind, key.ref}}); !errors.Is(err, replayError) {
 				t.Fatalf("replay error=%v", err)
 			}
-			if an.worker.deadlineDeferrals[key] != l.deadlineDeferrals {
+			if an.worker.deadlinesOf(key) != l.deadlineDeferrals {
 				t.Fatal("failed enqueue rearmed a capped ref")
 			}
 			failReplay = false
 			if err := an.replayJournal(context.Background(), [][2]string{{kind, key.ref}}); err != nil {
 				t.Fatal(err)
 			}
-			if replays != 1 || an.worker.deadlineDeferrals[other] != l.deadlineDeferrals {
+			if replays != 1 || an.worker.deadlinesOf(other) != l.deadlineDeferrals {
 				t.Fatal("Backfill replay count wrong or unrelated ref rearmed")
 			}
 			u = run(3)
-			if u.outcome != workDeferred || writes != 3 || an.worker.deadlineDeferrals[key] != 1 {
-				t.Fatalf("Backfill did not permit a fresh attempt: outcome=%d writes=%d count=%d", u.outcome, writes, an.worker.deadlineDeferrals[key])
+			if u.outcome != workDeferred || writes != 3 || an.worker.deadlinesOf(key) != 1 {
+				t.Fatalf("Backfill did not permit a fresh attempt: outcome=%d writes=%d count=%d", u.outcome, writes, an.worker.deadlinesOf(key))
 			}
 			t.Log("terminal finalize retained cap; fresh row skipped work; Backfill replay reset only its ref under lock")
 		})

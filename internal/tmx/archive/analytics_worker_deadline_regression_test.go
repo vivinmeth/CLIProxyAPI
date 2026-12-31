@@ -43,7 +43,9 @@ func TestWorkerSessionDeadlineDeferralsStop(t *testing.T) {
 		logger.ReplaceHooks(previousHooks)
 		logger.SetLevel(previousLevel)
 	})
-	an := &analytics{ctx: context.Background()}
+	// The fixture serves the size judgment an exhausted session gets before its terminal record
+	// (FLT-1279): an empty message set, within the cap, so the terminal path follows.
+	an := newInterleaveFixture(t).an
 	var unitCtx *workerDeadlineContext
 	writes := 0
 	recordBoundary := errors.New("observed terminal record boundary")

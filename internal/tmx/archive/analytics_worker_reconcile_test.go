@@ -90,7 +90,7 @@ func TestWorkerReconcileOutlastsLegacyBudget(t *testing.T) {
 	if sessions != 1 {
 		t.Fatalf("session after a long reconcile ran %d times, want 1", sessions)
 	}
-	if len(f.an.worker.deadlineDeferrals) != 0 {
+	if f.an.worker.refCount() != 0 {
 		t.Fatal("a completed reconcile changed deadline counts")
 	}
 	t.Logf("reconcile ran %s against a %s legacy budget, completed once, acked %v", 3*l.legacy, l.legacy, f.acked)
@@ -137,7 +137,7 @@ func TestWorkerReconcilePastOwnBudgetDefers(t *testing.T) {
 	if got := f.an.worker.deferred.Load(); got != int64(steps) {
 		t.Fatalf("deferred=%d, want %d", got, steps)
 	}
-	if len(f.an.worker.deadlineDeferrals) != 0 {
+	if f.an.worker.refCount() != 0 {
 		t.Fatal("reconcile deadlines entered the deadline cap")
 	}
 	t.Logf("%d reconciles past a %s budget: all deferred, none failed or acknowledged", steps, l.reconcile)

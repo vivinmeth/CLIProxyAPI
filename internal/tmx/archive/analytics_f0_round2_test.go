@@ -188,10 +188,7 @@ func TestF0ReplayJournalLockWaitHonorsContext(t *testing.T) {
 		return n
 	}
 	an.mu.Lock()
-	if an.worker.deadlineDeferrals == nil {
-		an.worker.deadlineDeferrals = map[journalRef]int{}
-	}
-	an.worker.deadlineDeferrals[journalRef{"session", "claude-code:f0-replay-a"}] = 2
+	an.worker.setDeadlines(journalRef{"session", "claude-code:f0-replay-a"}, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	done := make(chan error, 1)
 	go func() { done <- an.replayJournal(ctx, refs) }()
@@ -218,7 +215,7 @@ func TestF0ReplayJournalLockWaitHonorsContext(t *testing.T) {
 		t.Fatalf("replay queued %d entries, want 2", n)
 	}
 	an.mu.Lock()
-	left := an.worker.deadlineDeferrals[journalRef{"session", "claude-code:f0-replay-a"}]
+	left := an.worker.deadlinesOf(journalRef{"session", "claude-code:f0-replay-a"})
 	an.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("replay kept the ref's deadline cap (%d)", left)

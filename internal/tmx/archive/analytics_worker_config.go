@@ -35,5 +35,8 @@ func workerLimitsFromEnv() workerLimits {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_RAW_WINDOWS"))); err == nil && n >= 1 && n <= 100 {
 		l.rawWindows = n
 	}
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TMX_ANALYTICS_SESSION_PARK_MESSAGES"))); err == nil && n >= 1 && n <= maxParkMessages {
+		l.parkMessages = n
+	}
 	return l
 }

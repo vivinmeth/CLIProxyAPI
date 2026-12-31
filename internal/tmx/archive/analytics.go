@@ -62,14 +62,13 @@ const trgmIndexNames = `items_text_ts_trgm_idx, items_prose_ts_trgm_idx, items_t
 const (
 	// analyticsVersion is bumped when extraction changes; sessions extracted by an older version
 	// are rewritten on the next backfill.
-	analyticsVersion  = 2
-	journalTable      = schema + ".analytics_journal"
-	journalBatch      = 1000
-	sessionBatch      = 100 // imported sessions per step (see step)
-	analyticsPoll     = 3 * time.Second
-	prefetchChunkMsgs = 5000
-	maxAttempts       = 3
-	insertParamLimit  = 60000
+	analyticsVersion = 2
+	journalTable     = schema + ".analytics_journal"
+	journalBatch     = 1000
+	sessionBatch     = 100 // imported sessions per step (see step)
+	analyticsPoll    = 3 * time.Second
+	maxAttempts      = 3
+	insertParamLimit = 60000
 	// writeSession inserts once this much message/item content (or this many messages) is produced.
 	writeChunkBytes = 16 << 20
 	writeChunkMsgs  = 500
@@ -683,36 +682,11 @@ type sessionRow struct {
 // transaction; messages are produced and inserted a chunk at a time so a huge session never sits
 // in memory whole.
 func (an *analytics) writeSession(ctx context.Context, s sessionRow, msgs []msgRow) error {
-	existing := map[int]string{}
-	var storedVersion sql.NullInt64
-	if err := an.db.QueryRowContext(ctx, `SELECT version FROM sessions WHERE id = $1`, s.id).Scan(&storedVersion); err != nil &&
-		!errors.Is(err, sql.ErrNoRows) {
+	first, existingLen, sameVersion, err := an.storedPrefix(ctx, s.id, msgs)
+	if err != nil {
 		return err
 	}
-	if !storedVersion.Valid || storedVersion.Int64 == analyticsVersion {
-		rows, err := an.db.QueryContext(ctx, `SELECT seq, digest FROM messages WHERE session_id = $1`, s.id)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var seq int
-			var d string
-			if err = rows.Scan(&seq, &d); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			existing[seq] = d
-		}
-		if err = closeRows(rows); err != nil {
-			return err
-		}
-	}
-	first := 0
-	for first < len(msgs) && existing[first] == msgs[first].digest && existing[first] != "" {
-		first++
-	}
-	sameVersion := !storedVersion.Valid || storedVersion.Int64 == analyticsVersion
-	unchanged := sameVersion && first == len(msgs) && len(existing) == len(msgs)
+	unchanged := sameVersion && first == len(msgs) && existingLen == len(msgs)
 
 	tx, err := an.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -792,60 +766,139 @@ func (an *analytics) writeSession(ctx context.Context, s sessionRow, msgs []msgR
 	return an.commitUnit(ctx, tx)
 }
 
+// storedPrefix compares msgs with the messages analytics holds for session id: first is the
+// length of the prefix whose digests are unchanged (0 when an older version extracted it),
+// existingLen the number of stored messages compared, sameVersion whether the stored session (if
+// any) has the current extraction version.
+func (an *analytics) storedPrefix(ctx context.Context, id string, msgs []msgRow) (first, existingLen int, sameVersion bool, err error) {
+	existing := map[int]string{}
+	var storedVersion sql.NullInt64
+	if err = an.db.QueryRowContext(ctx, `SELECT version FROM sessions WHERE id = $1`, id).Scan(&storedVersion); err != nil &&
+		!errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, err
+	}
+	err = nil
+	sameVersion = !storedVersion.Valid || storedVersion.Int64 == analyticsVersion
+	if sameVersion {
+		rows, errQ := an.db.QueryContext(ctx, `SELECT seq, digest FROM messages WHERE session_id = $1`, id)
+		if errQ != nil {
+			return 0, 0, false, errQ
+		}
+		for rows.Next() {
+			var seq int
+			var d string
+			if errQ = rows.Scan(&seq, &d); errQ != nil {
+				_ = rows.Close()
+				return 0, 0, false, errQ
+			}
+			existing[seq] = d
+		}
+		if errQ = closeRows(rows); errQ != nil {
+			return 0, 0, false, errQ
+		}
+	}
+	for first < len(msgs) && existing[first] == msgs[first].digest && existing[first] != "" {
+		first++
+	}
+	return first, len(existing), sameVersion, nil
+}
+
+// unchangedPrefix is storedPrefix's first: messages before it need no rewrite.
+func (an *analytics) unchangedPrefix(ctx context.Context, id string, msgs []msgRow) (int, error) {
+	first, _, _, err := an.storedPrefix(ctx, id, msgs)
+	return first, err
+}
+
 func (an *analytics) deleteSession(ctx context.Context, id string) error {
 	_, err := an.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = $1`, id)
 	return err
 }
 
-// extractImportedBatch extracts imported sessions, warming the read cache per chunk of sessions
-// so blobs come out of R2 a pack span at a time. Returns the sessions that failed.
-func (an *analytics) extractImportedBatch(ctx context.Context, ids []string) map[string]error {
-	failed := map[string]error{}
-	for start := 0; start < len(ids); {
-		var manifests []string
-		end := start
-		for end < len(ids) && (end == start || len(manifests) < prefetchChunkMsgs) {
-			hs, err := an.messageHashes(ctx, ids[end])
-			if err != nil {
-				failed[ids[end]] = err
-			}
-			manifests = append(manifests, hs...)
-			end++
-		}
-		an.a.prefetchBodiesOpt(ctx, manifests, false)
-		for _, id := range ids[start:end] {
-			if failed[id] != nil {
-				continue
-			}
-			if err := an.extractImported(ctx, id); err != nil {
-				failed[id] = err
-			} else {
-				an.extracted.Add(1)
-			}
-		}
-		start = end
-	}
-	return failed
+// importedSet is one imported session's message set, read once: its size is judged, its
+// manifests prefetched and its messages written from the same rows.
+type importedSet struct {
+	msgs  []msgRow
+	model string
 }
 
-func (an *analytics) messageHashes(ctx context.Context, id string) ([]string, error) {
-	rows, err := an.a.db.QueryContext(ctx, `SELECT message FROM `+schema+`.session_messages WHERE session_id = $1`, id)
+// sizeResult is one session's size judgment (FLT-1279).
+type sizeResult struct {
+	verdict      sizeVerdict
+	pending, cap int   // sizeOver: the pending messages found, and the cap they exceed
+	err          error // sizeUnjudged: the error before the verdict (its safe code goes to status)
+}
+
+// judgeSize reads an imported session's message set and judges its size on that set. The cap
+// decision comes once the set has loaded: an unpark's exemption is used up there (takeExempt),
+// before any prefetch, whatever follows. Over the cap it returns sizeOver, and any error before
+// the verdict sizeUnjudged; neither returns the set, so nothing of it is prefetched. A unit that
+// fails to load its set never reaches the decision and keeps its exemption.
+func (an *analytics) judgeSize(ctx context.Context, id string) (importedSet, sizeResult) {
+	msgs, model, err := an.importedMessages(ctx, id)
 	if err != nil {
-		return nil, err
+		return importedSet{}, sizeResult{verdict: sizeUnjudged, err: err}
 	}
-	defer func() { _ = rows.Close() }()
-	var out []string
-	for rows.Next() {
-		var h string
-		if err = rows.Scan(&h); err != nil {
-			return nil, err
-		}
-		out = append(out, h)
+	set := importedSet{msgs: msgs, model: model}
+	if an.takeExempt(id) {
+		return set, sizeResult{verdict: sizeExempt}
 	}
-	return out, rows.Err()
+	parkCap := an.limits().parkMessages
+	pending, err := an.pendingMessages(ctx, id, msgs, parkCap)
+	switch {
+	case err != nil:
+		return importedSet{}, sizeResult{verdict: sizeUnjudged, err: err}
+	case pending > parkCap:
+		return importedSet{}, sizeResult{verdict: sizeOver, pending: pending, cap: parkCap}
+	}
+	return set, sizeResult{verdict: sizeUnder}
 }
 
-func (an *analytics) extractImported(ctx context.Context, id string) error {
+// pendingMessages counts msgs, an imported session's current message set, after the prefix
+// analytics holds unchanged, as far as judging it against parkCap needs. Total messages bound
+// pending work from above, so a set within the cap needs no read. The stored copy bounds it from
+// below (the unchanged prefix is never longer), so a set over the stored count by more than the
+// cap is over without reading digests; only the rest pays for the exact prefix, the same read
+// writeSession makes.
+func (an *analytics) pendingMessages(ctx context.Context, id string, msgs []msgRow, parkCap int) (int, error) {
+	if len(msgs) <= parkCap {
+		return len(msgs), nil
+	}
+	var stored int
+	err := an.db.QueryRowContext(ctx, `SELECT CASE WHEN version = $2 THEN messages ELSE 0 END FROM sessions
+		WHERE id = $1`, id, analyticsVersion).Scan(&stored)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if pending := len(msgs) - stored; pending > parkCap {
+		return pending, nil
+	}
+	first, err := an.unchangedPrefix(ctx, id, msgs)
+	if err != nil {
+		return 0, err
+	}
+	return len(msgs) - first, nil
+}
+
+// extractJudged prefetches and writes the message set judgeSize passed, warming the read cache
+// so the session's blobs come out of R2 a pack span at a time.
+func (an *analytics) extractJudged(ctx context.Context, id string, set importedSet) error {
+	// Owned tests count prefetches here; parked and unjudged sessions never reach it.
+	if err := an.boundary(ctx, "prefetch_session"); err != nil {
+		return err
+	}
+	manifests := make([]string, 0, len(set.msgs))
+	for _, m := range set.msgs {
+		manifests = append(manifests, m.blob)
+	}
+	an.a.prefetchBodiesOpt(ctx, manifests, false)
+	if err := an.extractImported(ctx, id, set); err != nil {
+		return err
+	}
+	an.extracted.Add(1)
+	return nil
+}
+
+func (an *analytics) extractImported(ctx context.Context, id string, set importedSet) error {
 	s := sessionRow{id: id, kind: "imported"}
 	var started, ended sql.NullTime
 	var via sql.NullBool
@@ -872,13 +925,27 @@ func (an *analytics) extractImported(ctx context.Context, id string) error {
 		s.viaProxy = &via.Bool
 	}
 	s.startedAt, s.endedAt = nullTimePtr(started), nullTimePtr(ended)
+	if set.model != "" {
+		s.model = set.model
+	}
+	if err = an.writeSession(ctx, s, set.msgs); err != nil {
+		return err
+	}
+	// Its proxied twin (same client session id) is shadowed by this transcript.
+	_, err = an.db.ExecContext(ctx, `UPDATE sessions SET shadowed_by = $1 WHERE id = $2`, id, "proxy:"+s.externalID)
+	return err
+}
 
+// importedMessages reads an imported session's message rows from the archive index, with their
+// digests and lazy producers (no blob is read until produce runs), and the last non-empty model.
+func (an *analytics) importedMessages(ctx context.Context, id string) ([]msgRow, string, error) {
 	rows, err := an.a.db.QueryContext(ctx, `SELECT external_id, seq, parent_id, ts, role, model, message, usage,
 		metadata FROM `+schema+`.session_messages WHERE session_id = $1 ORDER BY seq, ts, external_id`, id)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	var msgs []msgRow
+	var lastModel string
 	for rows.Next() {
 		var m msgRow
 		var ts sql.NullTime
@@ -886,7 +953,7 @@ func (an *analytics) extractImported(ctx context.Context, id string) error {
 		if err = rows.Scan(&m.externalID, &m.sourceSeq, &m.parentID, &ts, &m.role, &m.model, &m.blob, &usage,
 			&m.metadata); err != nil {
 			_ = rows.Close()
-			return err
+			return nil, "", err
 		}
 		m.ts, m.usage = nullTimePtr(ts), usage
 		m.digest = digestOf(m.blob, string(usage), string(m.metadata), m.externalID, m.parentID, m.role, m.model,
@@ -908,19 +975,14 @@ func (an *analytics) extractImported(ctx context.Context, id string) error {
 			return json.RawMessage(msg.Raw), items, nil
 		}
 		if m.model != "" {
-			s.model = m.model
+			lastModel = m.model
 		}
 		msgs = append(msgs, m)
 	}
 	if err = closeRows(rows); err != nil {
-		return err
+		return nil, "", err
 	}
-	if err = an.writeSession(ctx, s, msgs); err != nil {
-		return err
-	}
-	// Its proxied twin (same client session id) is shadowed by this transcript.
-	_, err = an.db.ExecContext(ctx, `UPDATE sessions SET shadowed_by = $1 WHERE id = $2`, id, "proxy:"+s.externalID)
-	return err
+	return msgs, lastModel, nil
 }
 
 type proxyExchange struct {
@@ -1182,10 +1244,12 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 		return nil, err
 	}
 	// Replay what failed before, and drop imported sessions the archive no longer has (a delete
-	// whose journal entry failed): extractImported deletes them.
+	// whose journal entry failed): extractImported deletes them. Parked sessions keep their
+	// records: only an unpark brings one back (AnalyticsUnpark), and the session entries queued
+	// below are parked again by the worker without a new record.
 	var replay [][2]string
 	var replayedFailed []string
-	rows, err := an.db.QueryContext(ctx, `SELECT journal_id, kind, ref FROM failed`)
+	rows, err := an.db.QueryContext(ctx, `SELECT journal_id, kind, ref FROM failed WHERE error <> $1`, parkedError)
 	if err != nil {
 		return nil, err
 	}
@@ -1282,8 +1346,10 @@ func (a *Archive) AnalyticsBackfill(ctx context.Context) (*BackfillResult, error
 		return nil, fmt.Errorf("requests: %w", err)
 	}
 	if len(replayedFailed) > 0 {
-		_, _ = an.db.ExecContext(ctx, `DELETE FROM failed WHERE journal_id = ANY($1::bigint[])`,
-			"{"+strings.Join(replayedFailed, ",")+"}")
+		// A row the worker turned parked since the scan above (the same journal id, upserted) is
+		// no longer a failure to replay: it stays, as every parked record does.
+		_, _ = an.db.ExecContext(ctx, `DELETE FROM failed WHERE journal_id = ANY($1::bigint[]) AND error <> $2`,
+			"{"+strings.Join(replayedFailed, ",")+"}", parkedError)
 	}
 	an.poke()
 	return res, nil
@@ -1516,8 +1582,31 @@ func (a *Archive) AnalyticsStatus(ctx context.Context) (map[string]any, error) {
 	if an == nil {
 		return nil, a.analyticsUnavailable()
 	}
+	// One scan gives the total and the per-kind backlog (FLT-1279: a stalled class shows its own).
 	var backlog, retrying int64
-	_ = a.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE attempts > 0) FROM `+journalTable).Scan(&backlog, &retrying)
+	byKindBacklog := map[string]int64{}
+	backlogKnown := false
+	if rows, err := a.db.QueryContext(ctx, `SELECT kind, count(*), count(*) FILTER (WHERE attempts > 0)
+		FROM `+journalTable+` GROUP BY kind`); err == nil {
+		backlogKnown = true
+		for rows.Next() {
+			var k string
+			var n, r int64
+			if rows.Scan(&k, &n, &r) != nil {
+				backlogKnown = false
+				break
+			}
+			byKindBacklog[k] = n
+			backlog += n
+			retrying += r
+		}
+		if closeRows(rows) != nil {
+			backlogKnown = false
+		}
+	}
+	var parkedSessions int64 = -1 // -1: the count could not be read
+	_ = an.db.QueryRowContext(ctx, `SELECT count(DISTINCT ref) FROM failed WHERE kind = 'session' AND error = $1`,
+		parkedError).Scan(&parkedSessions)
 	counts := map[string]int64{}
 	for _, t := range []string{"sessions", "messages", "items", "exchanges", "requests", "failed", "prompt_history", "session_attachments"} {
 		if t == "requests" && an.reqMirror == nil {
@@ -1549,29 +1638,37 @@ func (a *Archive) AnalyticsStatus(ctx context.Context) (map[string]any, error) {
 	if trgm == "" {
 		trgm = "built"
 	}
+	refRecords, refUnqueued := an.refCounts()
 	return map[string]any{
-		"enabled":                true,
-		"version":                analyticsVersion,
-		"journal_backlog":        backlog,
-		"journal_retrying":       retrying,
-		"counts":                 counts,
-		"sessions_by_kind":       byKind,
-		"processed":              an.processed.Load(),
-		"extracted":              an.extracted.Load(),
-		"failures":               an.failures.Load(),
-		"last_error":             lastErr,
-		"last_run":               time.Unix(an.lastRunUnix.Load(), 0).UTC(),
-		"completed_passes":       an.worker.passes.Load(),
-		"last_completed_pass":    time.Unix(an.worker.completedAt.Load(), 0).UTC(),
-		"worker_phase":           an.worker.phase.Load(),
-		"worker_phase_since":     time.Unix(an.worker.phaseAt.Load(), 0).UTC(),
-		"budget_deferrals":       an.worker.deferred.Load(),
-		"unknown_outcomes":       an.worker.unknown.Load(),
-		"unknown_kinds_selected": an.worker.unknownKinds.Load(),
-		"finalization_failures":  an.worker.finalizeFailures.Load(),
-		"finalization_code":      an.worker.finalizeCode.Load(),
-		"backfilling":            an.backfilling.Load(),
-		"trgm_index":             trgm,
+		"ref_records":             refRecords,
+		"ref_records_unqueued":    refUnqueued,
+		"enabled":                 true,
+		"version":                 analyticsVersion,
+		"journal_backlog":         backlog,
+		"journal_retrying":        retrying,
+		"journal_backlog_by_kind": byKindBacklog,
+		"parked_sessions":         parkedSessions,
+		"sessions_parked":         an.worker.parked.Load(),
+		"session_park_messages":   an.limits().parkMessages,
+		"stalled_classes":         an.stallStatus(byKindBacklog, backlogKnown),
+		"counts":                  counts,
+		"sessions_by_kind":        byKind,
+		"processed":               an.processed.Load(),
+		"extracted":               an.extracted.Load(),
+		"failures":                an.failures.Load(),
+		"last_error":              lastErr,
+		"last_run":                time.Unix(an.lastRunUnix.Load(), 0).UTC(),
+		"completed_passes":        an.worker.passes.Load(),
+		"last_completed_pass":     time.Unix(an.worker.completedAt.Load(), 0).UTC(),
+		"worker_phase":            an.worker.phase.Load(),
+		"worker_phase_since":      time.Unix(an.worker.phaseAt.Load(), 0).UTC(),
+		"budget_deferrals":        an.worker.deferred.Load(),
+		"unknown_outcomes":        an.worker.unknown.Load(),
+		"unknown_kinds_selected":  an.worker.unknownKinds.Load(),
+		"finalization_failures":   an.worker.finalizeFailures.Load(),
+		"finalization_code":       an.worker.finalizeCode.Load(),
+		"backfilling":             an.backfilling.Load(),
+		"trgm_index":              trgm,
 	}, nil
 }
 

@@ -64,6 +64,64 @@ working:
   replay and resets its count under the worker lock. A restart resets all counts. Separate
   durable counts would need journal schema or other DB bookkeeping.
   The session transaction shape is unchanged (per-chunk resume is FLT-1202).
+  Parking (FLT-1279): an imported session whose pending work (messages after the prefix
+  analytics holds unchanged, by digest) is over `TMX_ANALYTICS_SESSION_PARK_MESSAGES` (default
+  `10000`, accepts 1..10,000,000, read once per worker) gets a `failed` row with error
+  `parked:size`, and its journal rows are acknowledged: no prefetch, no extraction, no attempt
+  used. Two checks hold the cap. First, before any maintenance unit runs, a cheap check from
+  counts alone parks a session over the cap by total minus stored messages. Then the session's
+  unit reads its message rows once, judges the cap on that set (the exact prefix, every stored
+  digest, only when the total is over the cap) inside the unit's own budget, and prefetches and
+  writes that same set, so messages ingested after the first check can't slip past it. The size
+  is judged even after a ref used up its extraction deadline allowance, before that terminal
+  `work:timeout`: over the cap it parks instead. Size judgment never ends a session: any error
+  before the verdict (loading the set, the stored count, the exact prefix, or the cheap check; a
+  timeout, a server error or a lost connection alike) defers the unit (`not_before` moves on)
+  with no attempt and no deadline allowance used, no prefetch and no failed row. A session with
+  a parked row is acknowledged again with no new one; a parking unit writes one record, however
+  many journal rows it holds. The full backfill leaves parked rows alone, a row the worker parks
+  during it included. Only `POST /tmx/analytics/unpark` (`ref=` repeatable, else all parked)
+  brings one back: it queues it and grants one exemption from the cap, used up at the next cap
+  decision (once the unit's message set has loaded, before any prefetch) whatever follows: a
+  deferral, a failure, an unknown commit or a failed acknowledgment. A unit that never reaches
+  the decision keeps it; it is never given back, and a restart drops it, so the session parks
+  again. Parked rows stay until the session extracts, when the usual cleanup removes them. A
+  restart never unparks: the `failed` row, not memory, holds a park.
+  Ref records (FLT-1279): the worker keeps one in-memory record per journal ref, and every
+  per-ref decision reads it: the deadline count (the cap above), the open size failure (the
+  safe cause of its latest unjudged pass, `stage:class[:SQLSTATE]` such as
+  `size_read:error:42P01` or `size_check:timeout`, never error text or row data, and how many
+  passes), whether a size read used the unit's whole budget, whether its journal entries are
+  still queued, and an unpark's exemption. Three writers change it: the unit's work (a size
+  verdict closes the size failure; no verdict opens it or carries it on; an extraction past its
+  own deadline counts toward the cap), the finalize that commits (completed or parked drops the
+  record; a dead-letter or the attempt ceiling leaves it unqueued, keeping the count so the cap
+  holds), and an explicit replay (drops it). A restart drops every record, as it always reset
+  deadline counts. A record kept only for the cap lives until a replay or a restart; each such
+  record has its terminal `failed` row, so the failed table bounds them.
+  Stalls (FLT-1279, ruling 930): maintenance units run in three tiers, each in class and
+  selection order, while the shared `30m` budget lasts: fresh units of classes that haven't
+  stalled in the pass; then fresh units of a class that stalled in the pass (one of its units
+  used its whole own budget, in its extraction or its size read), so they wait behind later
+  classes but never behind a known staller; then known stallers (refs whose record shows a
+  deadline count or a size read that used its whole budget), on the extended budget. A size
+  read's stall never counts toward the deadline cap, so it never dead-letters. Status derives
+  stalls from the records, so a class's stall clears when its stalled refs complete, park, are
+  replayed or are dead-lettered (or after a restart), not when a pass runs its units cleanly:
+  a staller whose rerun fails outright stays listed while it stays on the extended budget.
+  `/tmx/analytics/status` adds `journal_backlog_by_kind`, `parked_sessions` (distinct parked
+  refs; -1 if unreadable), `sessions_parked` (since boot), `session_park_messages`,
+  `ref_records` and `ref_records_unqueued` (records held, and those kept only for the cap), and
+  `stalled_classes`: per class with queued refs whose record has a deadline count or an open
+  size failure, `kind`, `since` (the earliest such ref's first stalled pass while queued),
+  `stalled_secs`, `held_units` (those refs), `journal_entries`, `updated` (the latest such
+  pass), `deadline_stalls`, `size_unjudged` and `size_causes` (`cause`, `refs`, `passes`), so a
+  session whose size can't be judged stays listed, with its cause, until a verdict or a replay.
+  A class whose kind holds no journal entries isn't listed.
+  Not covered by F1: proxied sessions (`proxy`) aren't size-checked. Their extraction learns
+  its message count only by reading and rebuilding the whole request body from R2, so no check
+  can run before that read, and their cost is the body, not the pending messages. Raw-class
+  (`request`, `exchange`) stalls aren't tracked or shown (FLT-1503).
   `TMX_ANALYTICS_RAW_INTERVAL` defaults to `30s` (positive Go duration, at most `30m`;
   invalid values use the default, read once per worker). After that interval since a raw
   turn finished, the next maintenance-unit boundary runs a raw turn before more maintenance.

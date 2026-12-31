@@ -51,7 +51,7 @@ func TestWorkerDeadlineBudgetAndExclusions(t *testing.T) {
 				t.Fatalf("initial budget %v", got)
 			}
 			an.executeUnit(unitCtx, u)
-			if got := an.worker.deadlineDeferrals[journalRef{tc.kind, "ref"}]; got != tc.wantCount {
+			if got := an.worker.deadlinesOf(journalRef{tc.kind, "ref"}); got != tc.wantCount {
 				t.Fatalf("deadline count=%d, want %d", got, tc.wantCount)
 			}
 			wantBudget := l.expensive
@@ -161,7 +161,7 @@ func TestWorkerSessionDeadlineDeferralsPersistFailed(t *testing.T) {
 		t.Fatal("terminal journal row retained")
 	}
 	key := journalRef{"session", SessionKey(in.Harness, in.ExternalID)}
-	if an.worker.deadlineDeferrals[key] != l.deadlineDeferrals {
+	if an.worker.deadlinesOf(key) != l.deadlineDeferrals {
 		t.Fatal("terminal finalization lost its deadline cap")
 	}
 	var sources int
@@ -171,7 +171,7 @@ func TestWorkerSessionDeadlineDeferralsPersistFailed(t *testing.T) {
 	if _, err := a.AnalyticsBackfill(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if an.worker.deadlineDeferrals[key] != 0 {
+	if an.worker.deadlinesOf(key) != 0 {
 		t.Fatal("Backfill did not clear the replayed ref's deadline cap")
 	}
 }
