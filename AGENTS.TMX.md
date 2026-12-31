@@ -96,8 +96,14 @@ working:
   verdict closes the size failure; no verdict opens it or carries it on; an extraction past its
   own deadline counts toward the cap), the finalize that commits (completed or parked drops the
   record; a dead-letter or the attempt ceiling leaves it unqueued, keeping the count so the cap
-  holds), and an explicit replay (drops it). A restart drops every record, as it always reset
-  deadline counts. A record kept only for the cap lives until a replay or a restart; each such
+  holds), and an explicit replay (drops it). A record keeps its latest run's journal entry IDs.
+  When the primary COMMIT's outcome is unknown (a lost reply, a timeout), the worker reads those
+  IDs back: all gone means the COMMIT landed, and the finalize's transition applies. When that
+  read fails too, each pass (idle ones included) starts by checking queued records' IDs by
+  primary key: a record whose entries are all gone settles from their `failed` rows (a parked
+  row or none drops it; any other row leaves it unqueued for the cap). A capped run, which never
+  works, still marks its record queued, without adding a deadline. A restart drops every
+  record, as it always reset deadline counts. A record kept only for the cap lives until a replay or a restart; each such
   record has its terminal `failed` row, so the failed table bounds them.
   Stalls (FLT-1279, ruling 930): maintenance units run in three tiers, each in class and
   selection order, while the shared `30m` budget lasts: fresh units of classes that haven't

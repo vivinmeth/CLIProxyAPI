@@ -460,6 +460,9 @@ func (an *analytics) executeUnit(ctx context.Context, u *journalUnit) {
 	exhausted := limited && an.deadlineExhausted(key)
 	if exhausted && e.kind != "session" {
 		u.outcome, u.err, u.deadlineExhausted = workFailed, context.DeadlineExceeded, true
+		// The run marks the record queued (its new entries wait on this finalize) and adds no
+		// deadline: ownDeadline is false.
+		an.settleRun(u)
 		return
 	}
 	refs := make([]string, 0, len(u.entries))
@@ -776,6 +779,8 @@ func (an *analytics) step() (bool, error) {
 	if err != nil {
 		return false, safeWorkerError("select", err)
 	}
+	// Records whose acknowledgment never applied settle first, idle passes included.
+	an.reconcileRefs(ctx)
 	classes := makeUnits(entries)
 	var unknownKinds int64
 	for kind, us := range classes {
@@ -1248,9 +1253,14 @@ func (an *analytics) finalizeWork(ctx context.Context, units []*journalUnit) err
 		return fail("finalize_primary_unknown", err)
 	}
 	if err = commitWork(tx); err != nil {
+		var rejected *commitRejected
+		if !errors.As(err, &rejected) {
+			an.settleUnclear(units) // the COMMIT may have landed: read the acknowledgment back
+		}
 		return fail("finalize_primary_unknown", err)
 	}
 	if err = an.boundary(ctx, "primary_committed"); err != nil {
+		an.settleUnclear(units)
 		return fail("finalize_primary_unknown", err)
 	}
 	an.processed.Add(acknowledged)

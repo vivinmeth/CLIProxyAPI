@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"context"
 	"sort"
 	"time"
 
@@ -12,7 +13,9 @@ import (
 // into the ref's record:
 //
 //	settleRun    after the unit's work (executeUnit, or parkOversized for the units it settles)
-//	settleFinal  after the finalize that holds the unit commits
+//	settleFinal  after the finalize that holds the unit commits, also when a readback proves an
+//	             unknown COMMIT landed (settleUnclear), or a later pass finds the run's journal
+//	             entries gone (reconcileRefs: the final transition the worker never applied)
 //	dropRef      on an explicit replay (backfill or unpark), under the worker lock
 //
 // and every derived value reads the record: the deadline cap, the known-staller tier and the
@@ -25,9 +28,15 @@ import (
 //	no size verdict, safe cause c           settleRun    unjudged = c, unjudgedPasses+1, sizeStalled |= ownDeadline
 //	extraction used its whole own budget    settleRun    deadlines+1; at limits().deadlineDeferrals the
 //	                                                     outcome turns terminal (work:timeout)
+//	any run while S is open                 settleRun    queued set, ids = the run's journal entry ids
+//	                                                     (the capped shortcut too, which adds no deadline)
 //	cap decision with the exemption         takeExempt   exempt cleared, whatever follows
 //	finalize: completed or parked           settleFinal  S dropped
 //	finalize: acknowledged otherwise        settleFinal  queued cleared; deadlines kept (the cap holds)
+//	COMMIT outcome unknown, readback shows  settleUnclear  as the finalize above; a readback that finds
+//	  every acknowledged entry gone                        an entry, or fails, changes nothing
+//	queued S whose ids are all gone from    reconcileRefs  a parked failed row or none: S dropped;
+//	  the journal at a pass's start                        another failed row: queued cleared
 //	explicit replay                         dropRef      S dropped (an unpark then grants exempt)
 //
 // The record is in memory: a restart drops every one, as deadline counts always were.
@@ -49,6 +58,9 @@ type refState struct {
 	// queued: no finalize has acknowledged the ref's journal entries since the episode's latest
 	// pass. A dead-lettered ref keeps its deadlines (the cap) but no longer holds entries.
 	queued bool
+	// ids are the journal entry IDs of the episode's latest run. A queued record whose ids are all
+	// gone from the journal was acknowledged by a finalize whose transition never applied.
+	ids []int64
 	// exempt: an explicit unpark's one exemption from the size cap, used at the next cap decision.
 	exempt bool
 }
@@ -162,6 +174,11 @@ func (an *analytics) settleRun(u *journalUnit) {
 				st.since = now
 			}
 			st.at, st.queued = now, true
+			ids := make([]int64, 0, len(u.entries)) // a new slice: a snapshot may hold the old one
+			for _, e := range u.entries {
+				ids = append(ids, e.id)
+			}
+			st.ids = ids
 		}
 	})
 	if exhausted {
@@ -174,21 +191,176 @@ func (an *analytics) settleRun(u *journalUnit) {
 // whose entries were all acknowledged otherwise (dead-lettered) no longer holds any.
 func (an *analytics) settleFinal(units []*journalUnit) {
 	for _, u := range units {
-		switch u.outcome {
-		case workCompleted, workParked:
+		switch {
+		case u.outcome == workCompleted || u.outcome == workParked:
 			an.dropRef(unitKey(u))
-		case workFailed:
-			acked := u.deadlineExhausted
-			if !acked {
-				acked = true
-				for _, e := range u.entries {
-					acked = acked && e.attempts+1 >= maxAttempts
-				}
-			}
-			if acked {
-				an.refWrite(unitKey(u), func(st *refState) { st.queued = false })
+		case finalAck(u):
+			an.refWrite(unitKey(u), func(st *refState) { st.queued, st.ids = false, nil })
+		}
+	}
+}
+
+// finalAck reports a unit whose finalize acknowledges (deletes) its journal entries: completed,
+// parked, or failed at the deadline cap or the attempt ceiling (finalizeWork's done set).
+func finalAck(u *journalUnit) bool {
+	switch u.outcome {
+	case workCompleted, workParked:
+		return true
+	case workFailed:
+		acked := u.deadlineExhausted
+		if !acked {
+			acked = true
+			for _, e := range u.entries {
+				acked = acked && e.attempts+1 >= maxAttempts
 			}
 		}
+		return acked
+	}
+	return false
+}
+
+// journalPresent returns which of ids are still in the journal (primary key lookups).
+func (an *analytics) journalPresent(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	rows, err := an.a.db.QueryContext(ctx, `SELECT id FROM `+journalTable+` WHERE id = ANY($1::bigint[])`, pgInt64Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	present := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		present[id] = true
+	}
+	return present, closeRows(rows)
+}
+
+// settleUnclear resolves a primary COMMIT whose outcome is unknown (a lost reply, a timeout, a
+// session ended by FATAL): it reads back which acknowledged entries are still in the journal, and
+// applies the final transition only to units whose entries are all gone, so the COMMIT landed.
+// One still there means it rolled back (it was one transaction), and the record stays as the
+// rerun will find it. A readback that fails changes nothing; reconcileRefs settles the records
+// on a later pass. It runs on its own budget: the finalize's may be what ran out.
+func (an *analytics) settleUnclear(units []*journalUnit) {
+	var acked []*journalUnit
+	var ids []int64
+	for _, u := range units {
+		if finalAck(u) {
+			acked = append(acked, u)
+			for _, e := range u.entries {
+				ids = append(ids, e.id)
+			}
+		}
+	}
+	if len(acked) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), an.limits().finalize)
+	defer cancel()
+	if err := an.boundary(ctx, "ack_readback"); err != nil {
+		return
+	}
+	present, err := an.journalPresent(ctx, ids)
+	if err != nil {
+		return
+	}
+	var landed []*journalUnit
+	for _, u := range acked {
+		gone := true
+		for _, e := range u.entries {
+			gone = gone && !present[e.id]
+		}
+		if gone {
+			landed = append(landed, u)
+		}
+	}
+	an.settleFinal(landed)
+}
+
+// reconcileRefs applies, at the start of a pass, the final transition of records still marked
+// queued whose latest run's journal entries are all gone: a finalize acknowledged them but its
+// transition never applied (an unknown COMMIT whose readback failed, or entries removed outside
+// the worker). The entries' failed rows name the outcome: a parked row, or none (a completed run
+// clears them), drops the record; any other failed row is a dead-letter, which leaves it
+// unqueued for the cap. Without it such a record would stay queued for good: listed as a stall
+// with nothing held, and outside the failed-row bound on unqueued records. Reads use primary
+// keys only; any read error leaves every record for the next pass. The caller holds the worker
+// lock (every other writer does too); no DB I/O runs under refMu.
+func (an *analytics) reconcileRefs(ctx context.Context) {
+	type snap struct {
+		key journalRef
+		ids []int64
+		at  time.Time
+	}
+	var queued []snap
+	var ids []int64
+	an.worker.refMu.Lock()
+	for key, st := range an.worker.refs {
+		if st.open() && st.queued && len(st.ids) > 0 {
+			queued = append(queued, snap{key, st.ids, st.at})
+			ids = append(ids, st.ids...)
+		}
+	}
+	an.worker.refMu.Unlock()
+	if len(queued) == 0 {
+		return
+	}
+	present, err := an.journalPresent(ctx, ids)
+	if err != nil {
+		return
+	}
+	var gone []snap
+	var goneIDs []int64
+	for _, s := range queued {
+		left := false
+		for _, id := range s.ids {
+			left = left || present[id]
+		}
+		if !left {
+			gone = append(gone, s)
+			goneIDs = append(goneIDs, s.ids...)
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	rows, err := an.db.QueryContext(ctx, `SELECT journal_id, error FROM failed WHERE journal_id = ANY($1::bigint[])`, pgInt64Array(goneIDs))
+	if err != nil {
+		return
+	}
+	failed := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var msg string
+		if err = rows.Scan(&id, &msg); err != nil {
+			_ = rows.Close()
+			return
+		}
+		failed[id] = msg
+	}
+	if closeRows(rows) != nil {
+		return
+	}
+	for _, s := range gone {
+		deadLetter := false
+		for _, id := range s.ids {
+			if msg, ok := failed[id]; ok && msg != parkedError {
+				deadLetter = true
+			}
+		}
+		an.refWrite(s.key, func(st *refState) {
+			if !st.queued || !st.at.Equal(s.at) {
+				return // changed since the snapshot: its newer run decides
+			}
+			if deadLetter {
+				st.queued, st.ids = false, nil
+			} else {
+				*st = refState{}
+			}
+		})
+		log.WithFields(log.Fields{"kind": s.key.kind, "ref": s.key.ref, "dead_letter": deadLetter}).Info("tmx analytics: settled a ref whose acknowledgment was never applied")
 	}
 }
 
