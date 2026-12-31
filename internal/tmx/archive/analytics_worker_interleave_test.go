@@ -185,6 +185,13 @@ func newInterleaveFixture(t *testing.T) *interleaveFixture {
 				for _, id := range interleaveIDs(args[0].Value) {
 					r.data = append(r.data, []driver.Value{id})
 				}
+			// The session size check (FLT-1279): no parked records and no stored messages, so
+			// every fixture session is judged small and runs. A failed check would defer them.
+			case strings.HasPrefix(q, "SELECT DISTINCT ref FROM failed"):
+				r.cols = []string{"ref"}
+			case strings.HasPrefix(q, "SELECT session_id, count(*) FROM "+schema+".session_messages"),
+				strings.HasPrefix(q, "SELECT id, CASE WHEN version"):
+				r.cols = []string{"id", "n"}
 			default:
 				return nil, fmt.Errorf("unexpected fixture query: %s", q)
 			}
