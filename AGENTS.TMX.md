@@ -68,8 +68,9 @@ working:
   pending work (messages after the prefix analytics holds unchanged, by digest) is over
   `TMX_ANALYTICS_SESSION_PARK_MESSAGES` (default `10000`, accepts 1..10,000,000, read once per
   worker) gets a `failed` row with error `parked:size`, and its journal rows are acknowledged:
-  no prefetch, no extraction, no attempt used. Only sessions whose total message count is over
-  the cap pay for the exact prefix. A session with a parked row is acknowledged again without a
+  no prefetch, no extraction, no attempt used. A session over the cap by total minus stored
+  messages parks at once; only one over it by total alone pays for the exact prefix (every
+  message row's digest). A session with a parked row is acknowledged again without a
   new one; the full backfill leaves parked rows alone. Only `POST /tmx/analytics/unpark`
   (`ref=` repeatable, else all parked) brings one back: it queues it and lets its next unit
   skip the size check once (in memory: a restart first parks it again). Parked rows stay until

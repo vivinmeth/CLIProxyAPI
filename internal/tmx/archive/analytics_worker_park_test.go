@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -138,13 +139,37 @@ func TestWorkerParkCountsOnlyPendingMessages(t *testing.T) {
 	if n := workerCount(t, an, `SELECT messages FROM sessions WHERE id=$1`, ref); n != 7 {
 		t.Fatalf("small growth of a large session: %d messages, want 7 (not parked)", n)
 	}
-	parkIngest(t, a, "growing", 11) // 4 pending: over the cap
+	// One more message, but the second one changed: the unchanged prefix is 1, so 7 messages
+	// are pending although the session grew by one (the exact prefix, not the stored count).
+	in := SessionIngest{Harness: "claude-code", ExternalID: "growing"}
+	for i := 1; i <= 8; i++ {
+		body := fmt.Sprintf(`{"role":"user","content":"message %d"}`, i)
+		if i == 2 {
+			body = `{"role":"user","content":"message 2, edited"}`
+		}
+		in.Messages = append(in.Messages, MessageIngest{ExternalID: fmt.Sprintf("m%d", i), Seq: int64(i), Role: "user", Message: []byte(body)})
+	}
+	if _, err := a.IngestSession(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	parkPending := 0
+	if msgs, _, err := an.importedMessages(context.Background(), ref); err == nil {
+		first, _ := an.unchangedPrefix(context.Background(), ref, msgs)
+		parkPending = len(msgs) - first
+	}
 	parkDrain(t, an, 5)
 	if n := workerCount(t, an, `SELECT count(*) FROM failed WHERE ref=$1 AND error='parked:size'`, ref); n != 1 {
-		t.Fatalf("growth past the cap: %d parked records, want 1", n)
+		t.Fatalf("rewrite past the cap (pending %d): %d parked records, want 1", parkPending, n)
 	}
 	if n := workerCount(t, an, `SELECT messages FROM sessions WHERE id=$1`, ref); n != 7 {
 		t.Fatalf("parked session's stored copy changed: %d messages, want 7 kept", n)
+	}
+
+	// Never extracted and over the cap by its total alone: parked without the exact read.
+	giant := parkIngest(t, a, "never-extracted", 9)
+	parkDrain(t, an, 5)
+	if n := workerCount(t, an, `SELECT count(*) FROM failed WHERE ref=$1 AND error='parked:size'`, giant); n != 1 {
+		t.Fatalf("never-extracted session over the cap: %d parked records, want 1", n)
 	}
 }
 

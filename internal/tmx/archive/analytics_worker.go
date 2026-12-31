@@ -927,8 +927,8 @@ func (an *analytics) parkOversized(units []*journalUnit) (parked, rest []*journa
 	for _, ref := range already {
 		isParked[ref] = true
 	}
-	// Total messages bound pending work from above, so only sessions over the cap need the
-	// exact prefix, which reads every message row's digest.
+	// Total messages bound pending work from above, so only sessions over the cap need more
+	// checks; the exact prefix reads every message row's digest.
 	total := map[string]int{}
 	rows, err := an.a.db.QueryContext(ctx, `SELECT session_id, count(*) FROM `+schema+`.session_messages
 		WHERE session_id = ANY($1::text[]) GROUP BY session_id`, pgTextArray(refs))
@@ -949,12 +949,38 @@ func (an *analytics) parkOversized(units []*journalUnit) (parked, rest []*journa
 		log.WithField("error", safeWorkerError("size_check", err).Error()).Warn("tmx analytics: session size check failed, parking none")
 		return nil, units
 	}
+	// The stored copy bounds pending work from below: the unchanged prefix is never longer than
+	// it, so a session whose total exceeds its stored messages by more than the cap is parked
+	// without reading its rows (one never extracted, or extracted by an older version, stores 0).
+	stored := map[string]int{}
+	rows, err = an.db.QueryContext(ctx, `SELECT id, CASE WHEN version = $2 THEN messages ELSE 0 END FROM sessions
+		WHERE id = ANY($1::text[])`, pgTextArray(refs), analyticsVersion)
+	if err == nil {
+		for rows.Next() {
+			var id string
+			var n int
+			if err = rows.Scan(&id, &n); err != nil {
+				break
+			}
+			stored[id] = n
+		}
+		if errC := closeRows(rows); err == nil {
+			err = errC
+		}
+	}
+	if err != nil {
+		log.WithField("error", safeWorkerError("size_check", err).Error()).Warn("tmx analytics: session size check failed, parking none")
+		return nil, units
+	}
 	for _, u := range units {
 		ref := u.entries[0].ref
 		switch {
 		case an.worker.unparked[ref]:
 		case isParked[ref]:
 			u.outcome, u.parkRecord = workParked, false
+		case total[ref]-stored[ref] > l.parkMessages:
+			u.outcome, u.parkRecord = workParked, true
+			log.WithFields(log.Fields{"kind": "session", "ref": ref, "pending_at_least": total[ref] - stored[ref], "cap": l.parkMessages}).Warn("tmx analytics: parked an oversized session")
 		case total[ref] > l.parkMessages:
 			pending, errP := an.pendingImported(ctx, ref)
 			if errP != nil {
